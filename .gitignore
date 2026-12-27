@@ -17,3 +17,6 @@ datasets.zip
 # local scratch
 *.tmp
 *.log
+
+# workbuddy memory
+.workbuddy/
