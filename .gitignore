@@ -1,0 +1,19 @@
+# build artifacts / caches
+__pycache__/
+*.pyc
+add_test/build/
+add_test/build_*/
+qe_bridge/build/
+qe_bridge/fft/build/
+
+# IDE / tool state
+add_test/.arts/
+.vscode/
+.idea/
+
+# redundant archives (datasets/ is tracked directly)
+datasets.zip
+
+# local scratch
+*.tmp
+*.log

@@ -1,0 +1,1073 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <iomanip>
+#include <map>
+#include <sstream>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+#include "acl/acl.h"
+#include "kernel_operator.h"
+
+constexpr int32_t BUFFER_NUM = 2;
+constexpr uint32_t BLOCK_DIM = 4;
+constexpr uint32_t TILE_LEN = 128;
+constexpr uint32_t CHUNK_SIZE = BLOCK_DIM * BUFFER_NUM * TILE_LEN; // 1024
+constexpr double HARTREE_TO_EV = 27.211652; // 2 * RYTOEV from VASP constant
+
+struct D3TilingData {
+    uint32_t totalLength;
+    uint32_t tileNum;
+    float s6;
+    float s8;
+    float sr6;
+    float sr8;
+};
+
+struct CNTilingData {
+    uint32_t totalLength;
+    uint32_t tileNum;
+    float k1;
+};
+
+class KernelD3Zero3D {
+public:
+    __aicore__ inline KernelD3Zero3D() {}
+    __aicore__ inline void Init(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                GM_ADDR c6, GM_ADDR c8, GM_ADDR r0,
+                                GM_ADDR e6, GM_ADDR e8,
+                                GM_ADDR fx, GM_ADDR fy, GM_ADDR fz,
+                                uint32_t totalLength, uint32_t tileNum,
+                                float s6, float s8, float sr6, float sr8)
+    {
+        ASSERT(AscendC::GetBlockNum() != 0 && "block dim can not be zero!");
+        this->blockLength = totalLength / AscendC::GetBlockNum();
+        this->tileNum = tileNum;
+        ASSERT(tileNum != 0 && "tile num can not be zero!");
+        this->tileLength = this->blockLength / tileNum / BUFFER_NUM;
+        this->s6 = s6;
+        this->s8 = s8;
+        this->sr6 = sr6;
+        this->sr8 = sr8;
+
+        uint32_t offset = this->blockLength * AscendC::GetBlockIdx();
+        dxGm.SetGlobalBuffer((__gm__ float *)dx + offset, this->blockLength);
+        dyGm.SetGlobalBuffer((__gm__ float *)dy + offset, this->blockLength);
+        dzGm.SetGlobalBuffer((__gm__ float *)dz + offset, this->blockLength);
+        c6Gm.SetGlobalBuffer((__gm__ float *)c6 + offset, this->blockLength);
+        c8Gm.SetGlobalBuffer((__gm__ float *)c8 + offset, this->blockLength);
+        r0Gm.SetGlobalBuffer((__gm__ float *)r0 + offset, this->blockLength);
+        e6Gm.SetGlobalBuffer((__gm__ float *)e6 + offset, this->blockLength);
+        e8Gm.SetGlobalBuffer((__gm__ float *)e8 + offset, this->blockLength);
+        fxGm.SetGlobalBuffer((__gm__ float *)fx + offset, this->blockLength);
+        fyGm.SetGlobalBuffer((__gm__ float *)fy + offset, this->blockLength);
+        fzGm.SetGlobalBuffer((__gm__ float *)fz + offset, this->blockLength);
+
+        uint32_t tileBytes = this->tileLength * sizeof(float);
+        pipe.InitBuffer(inQueueDx, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDy, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDz, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueC6, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueC8, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueR0, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueE6, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueE8, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFx, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFy, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFz, BUFFER_NUM, tileBytes);
+
+        pipe.InitBuffer(bufA, tileBytes);
+        pipe.InitBuffer(bufB, tileBytes);
+        pipe.InitBuffer(bufC, tileBytes);
+        pipe.InitBuffer(bufD, tileBytes);
+        pipe.InitBuffer(bufE, tileBytes);
+        pipe.InitBuffer(bufF, tileBytes);
+        pipe.InitBuffer(bufG, tileBytes);
+        pipe.InitBuffer(bufS, tileBytes);
+    }
+
+    __aicore__ inline void Process()
+    {
+        int32_t loopCount = this->tileNum * BUFFER_NUM;
+        for (int32_t i = 0; i < loopCount; i++) {
+            CopyIn(i);
+            Compute();
+            CopyOut(i);
+        }
+    }
+
+private:
+    __aicore__ inline void CopyIn(int32_t progress)
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.AllocTensor<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.AllocTensor<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.AllocTensor<float>();
+        AscendC::LocalTensor<float> c6Local = inQueueC6.AllocTensor<float>();
+        AscendC::LocalTensor<float> c8Local = inQueueC8.AllocTensor<float>();
+        AscendC::LocalTensor<float> r0Local = inQueueR0.AllocTensor<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(dxLocal, dxGm[off], this->tileLength);
+        AscendC::DataCopy(dyLocal, dyGm[off], this->tileLength);
+        AscendC::DataCopy(dzLocal, dzGm[off], this->tileLength);
+        AscendC::DataCopy(c6Local, c6Gm[off], this->tileLength);
+        AscendC::DataCopy(c8Local, c8Gm[off], this->tileLength);
+        AscendC::DataCopy(r0Local, r0Gm[off], this->tileLength);
+        inQueueDx.EnQue(dxLocal);
+        inQueueDy.EnQue(dyLocal);
+        inQueueDz.EnQue(dzLocal);
+        inQueueC6.EnQue(c6Local);
+        inQueueC8.EnQue(c8Local);
+        inQueueR0.EnQue(r0Local);
+    }
+
+    __aicore__ inline void Compute()
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.DeQue<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.DeQue<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.DeQue<float>();
+        AscendC::LocalTensor<float> c6Local = inQueueC6.DeQue<float>();
+        AscendC::LocalTensor<float> c8Local = inQueueC8.DeQue<float>();
+        AscendC::LocalTensor<float> r0Local = inQueueR0.DeQue<float>();
+        AscendC::LocalTensor<float> e6Local = outQueueE6.AllocTensor<float>();
+        AscendC::LocalTensor<float> e8Local = outQueueE8.AllocTensor<float>();
+        AscendC::LocalTensor<float> fxLocal = outQueueFx.AllocTensor<float>();
+        AscendC::LocalTensor<float> fyLocal = outQueueFy.AllocTensor<float>();
+        AscendC::LocalTensor<float> fzLocal = outQueueFz.AllocTensor<float>();
+
+        AscendC::LocalTensor<float> tA = bufA.Get<float>();
+        AscendC::LocalTensor<float> tB = bufB.Get<float>();
+        AscendC::LocalTensor<float> tC = bufC.Get<float>();
+        AscendC::LocalTensor<float> tD = bufD.Get<float>();
+        AscendC::LocalTensor<float> tE = bufE.Get<float>();
+        AscendC::LocalTensor<float> tF = bufF.Get<float>();
+        AscendC::LocalTensor<float> tG = bufG.Get<float>();
+        AscendC::LocalTensor<float> tS = bufS.Get<float>();
+        uint32_t len = this->tileLength;
+
+        AscendC::Mul(tA, dxLocal, dxLocal, len);
+        AscendC::Mul(tB, dyLocal, dyLocal, len);
+        AscendC::Add(tC, tA, tB, len);
+        AscendC::Mul(tA, dzLocal, dzLocal, len);
+        AscendC::Add(tS, tC, tA, len);
+
+        AscendC::Muls(tA, r0Local, this->sr6, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Div(tA, tB, tS, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Mul(tC, tB, tB, len);
+        AscendC::Mul(tD, tC, tB, len);
+        AscendC::Mul(tC, tD, tA, len);
+        AscendC::Muls(tB, tC, 6.0f, len);
+        AscendC::Adds(tC, tB, 1.0f, len);
+        AscendC::Div(tG, tB, tC, len);
+
+        AscendC::Mul(tA, tS, tS, len);
+        AscendC::Mul(tB, tA, tS, len);
+        AscendC::Mul(tD, tB, tC, len);
+        AscendC::Div(tB, c6Local, tD, len);
+        AscendC::Muls(tE, tB, this->s6, len);
+        AscendC::Muls(e6Local, tE, -1.0f, len);
+
+        AscendC::Muls(tB, tG, 14.0f, len);
+        AscendC::Adds(tC, tB, -6.0f, len);
+        AscendC::Mul(tD, tE, tC, len);
+        AscendC::Div(fxLocal, tD, tS, len);
+        AscendC::Mul(tF, tA, tA, len);
+
+        AscendC::Muls(tA, r0Local, this->sr8, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Div(tA, tB, tS, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Mul(tC, tB, tB, len);
+        AscendC::Mul(tA, tC, tC, len);
+        AscendC::Muls(tB, tA, 6.0f, len);
+        AscendC::Adds(tC, tB, 1.0f, len);
+        AscendC::Div(tG, tB, tC, len);
+
+        AscendC::Mul(tA, tF, tC, len);
+        AscendC::Div(tB, c8Local, tA, len);
+        AscendC::Muls(tD, tB, this->s8, len);
+        AscendC::Muls(e8Local, tD, -1.0f, len);
+
+        AscendC::Muls(tA, tG, 16.0f, len);
+        AscendC::Adds(tC, tA, -8.0f, len);
+        AscendC::Mul(tB, tD, tC, len);
+        AscendC::Div(tA, tB, tS, len);
+
+        AscendC::Add(tC, fxLocal, tA, len);
+        AscendC::Mul(fxLocal, tC, dxLocal, len);
+        AscendC::Mul(fyLocal, tC, dyLocal, len);
+        AscendC::Mul(fzLocal, tC, dzLocal, len);
+
+        outQueueE6.EnQue<float>(e6Local);
+        outQueueE8.EnQue<float>(e8Local);
+        outQueueFx.EnQue<float>(fxLocal);
+        outQueueFy.EnQue<float>(fyLocal);
+        outQueueFz.EnQue<float>(fzLocal);
+        inQueueDx.FreeTensor(dxLocal);
+        inQueueDy.FreeTensor(dyLocal);
+        inQueueDz.FreeTensor(dzLocal);
+        inQueueC6.FreeTensor(c6Local);
+        inQueueC8.FreeTensor(c8Local);
+        inQueueR0.FreeTensor(r0Local);
+    }
+
+    __aicore__ inline void CopyOut(int32_t progress)
+    {
+        AscendC::LocalTensor<float> e6Local = outQueueE6.DeQue<float>();
+        AscendC::LocalTensor<float> e8Local = outQueueE8.DeQue<float>();
+        AscendC::LocalTensor<float> fxLocal = outQueueFx.DeQue<float>();
+        AscendC::LocalTensor<float> fyLocal = outQueueFy.DeQue<float>();
+        AscendC::LocalTensor<float> fzLocal = outQueueFz.DeQue<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(e6Gm[off], e6Local, this->tileLength);
+        AscendC::DataCopy(e8Gm[off], e8Local, this->tileLength);
+        AscendC::DataCopy(fxGm[off], fxLocal, this->tileLength);
+        AscendC::DataCopy(fyGm[off], fyLocal, this->tileLength);
+        AscendC::DataCopy(fzGm[off], fzLocal, this->tileLength);
+        outQueueE6.FreeTensor(e6Local);
+        outQueueE8.FreeTensor(e8Local);
+        outQueueFx.FreeTensor(fxLocal);
+        outQueueFy.FreeTensor(fyLocal);
+        outQueueFz.FreeTensor(fzLocal);
+    }
+
+private:
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueDx, inQueueDy, inQueueDz;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueC6, inQueueC8, inQueueR0;
+    AscendC::TQue<AscendC::TPosition::VECOUT, BUFFER_NUM> outQueueE6, outQueueE8, outQueueFx, outQueueFy, outQueueFz;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bufA, bufB, bufC, bufD, bufE, bufF, bufG, bufS;
+    AscendC::GlobalTensor<float> dxGm, dyGm, dzGm, c6Gm, c8Gm, r0Gm;
+    AscendC::GlobalTensor<float> e6Gm, e8Gm, fxGm, fyGm, fzGm;
+    uint32_t blockLength, tileNum, tileLength;
+    float s6, s8, sr6, sr8;
+};
+
+class KernelD3CN {
+public:
+    __aicore__ inline KernelD3CN() {}
+    __aicore__ inline void Init(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                GM_ADDR rc, GM_ADDR mask,
+                                GM_ADDR fv, GM_ADDR dfc,
+                                uint32_t totalLength, uint32_t tileNum, float k1)
+    {
+        ASSERT(AscendC::GetBlockNum() != 0 && "block dim can not be zero!");
+        this->blockLength = totalLength / AscendC::GetBlockNum();
+        this->tileNum = tileNum;
+        ASSERT(tileNum != 0 && "tile num can not be zero!");
+        this->tileLength = this->blockLength / tileNum / BUFFER_NUM;
+        this->k1 = k1;
+
+        uint32_t offset = this->blockLength * AscendC::GetBlockIdx();
+        dxGm.SetGlobalBuffer((__gm__ float *)dx + offset, this->blockLength);
+        dyGm.SetGlobalBuffer((__gm__ float *)dy + offset, this->blockLength);
+        dzGm.SetGlobalBuffer((__gm__ float *)dz + offset, this->blockLength);
+        rcGm.SetGlobalBuffer((__gm__ float *)rc + offset, this->blockLength);
+        maskGm.SetGlobalBuffer((__gm__ float *)mask + offset, this->blockLength);
+        fvGm.SetGlobalBuffer((__gm__ float *)fv + offset, this->blockLength);
+        dfcGm.SetGlobalBuffer((__gm__ float *)dfc + offset, this->blockLength);
+
+        uint32_t tileBytes = this->tileLength * sizeof(float);
+        pipe.InitBuffer(inQueueDx, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDy, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDz, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueRc, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueMask, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFv, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueDfc, BUFFER_NUM, tileBytes);
+
+        pipe.InitBuffer(bufA, tileBytes);
+        pipe.InitBuffer(bufB, tileBytes);
+        pipe.InitBuffer(bufC, tileBytes);
+        pipe.InitBuffer(bufS, tileBytes);
+        pipe.InitBuffer(bufR, tileBytes);
+        pipe.InitBuffer(bufExp, tileBytes);
+        pipe.InitBuffer(bufDenom, tileBytes);
+    }
+
+    __aicore__ inline void Process()
+    {
+        int32_t loopCount = this->tileNum * BUFFER_NUM;
+        for (int32_t i = 0; i < loopCount; i++) {
+            CopyIn(i);
+            Compute();
+            CopyOut(i);
+        }
+    }
+
+private:
+    __aicore__ inline void CopyIn(int32_t progress)
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.AllocTensor<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.AllocTensor<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.AllocTensor<float>();
+        AscendC::LocalTensor<float> rcLocal = inQueueRc.AllocTensor<float>();
+        AscendC::LocalTensor<float> maskLocal = inQueueMask.AllocTensor<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(dxLocal, dxGm[off], this->tileLength);
+        AscendC::DataCopy(dyLocal, dyGm[off], this->tileLength);
+        AscendC::DataCopy(dzLocal, dzGm[off], this->tileLength);
+        AscendC::DataCopy(rcLocal, rcGm[off], this->tileLength);
+        AscendC::DataCopy(maskLocal, maskGm[off], this->tileLength);
+        inQueueDx.EnQue(dxLocal);
+        inQueueDy.EnQue(dyLocal);
+        inQueueDz.EnQue(dzLocal);
+        inQueueRc.EnQue(rcLocal);
+        inQueueMask.EnQue(maskLocal);
+    }
+
+    __aicore__ inline void Compute()
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.DeQue<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.DeQue<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.DeQue<float>();
+        AscendC::LocalTensor<float> rcLocal = inQueueRc.DeQue<float>();
+        AscendC::LocalTensor<float> maskLocal = inQueueMask.DeQue<float>();
+        AscendC::LocalTensor<float> fvLocal = outQueueFv.AllocTensor<float>();
+        AscendC::LocalTensor<float> dfcLocal = outQueueDfc.AllocTensor<float>();
+
+        AscendC::LocalTensor<float> tA = bufA.Get<float>();
+        AscendC::LocalTensor<float> tB = bufB.Get<float>();
+        AscendC::LocalTensor<float> tC = bufC.Get<float>();
+        AscendC::LocalTensor<float> tS = bufS.Get<float>();
+        AscendC::LocalTensor<float> tR = bufR.Get<float>();
+        AscendC::LocalTensor<float> tExp = bufExp.Get<float>();
+        AscendC::LocalTensor<float> tDenom = bufDenom.Get<float>();
+        uint32_t len = this->tileLength;
+
+        // 1. r^2 = dx^2 + dy^2 + dz^2, r = sqrt(r^2)
+        AscendC::Mul(tA, dxLocal, dxLocal, len);
+        AscendC::Mul(tB, dyLocal, dyLocal, len);
+        AscendC::Add(tC, tA, tB, len);
+        AscendC::Mul(tA, dzLocal, dzLocal, len);
+        AscendC::Add(tS, tC, tA, len);
+        AscendC::Sqrt(tR, tS, len);
+
+        // 2. fv = mask / (1 + exp(-k1 * (rc / r - 1)))
+        AscendC::Div(tA, rcLocal, tR, len);
+        AscendC::Adds(tB, tA, -1.0f, len);
+        AscendC::Muls(tC, tB, -this->k1, len);
+        AscendC::Exp(tExp, tC, len);
+        AscendC::Adds(tDenom, tExp, 1.0f, len);
+        AscendC::Div(fvLocal, maskLocal, tDenom, len);
+
+        // 3. dfc = k1 * rc * (exp(arg) * fv^2) / r^3（无 1 - fv 抵消，padding 自动归 0）
+        AscendC::Mul(tA, fvLocal, fvLocal, len);
+        AscendC::Mul(tB, tA, tExp, len);
+        AscendC::Mul(tC, tB, rcLocal, len);
+        AscendC::Muls(tA, tC, this->k1, len);
+        AscendC::Mul(tB, tS, tR, len);
+        AscendC::Div(dfcLocal, tA, tB, len);
+
+        outQueueFv.EnQue<float>(fvLocal);
+        outQueueDfc.EnQue<float>(dfcLocal);
+        inQueueDx.FreeTensor(dxLocal);
+        inQueueDy.FreeTensor(dyLocal);
+        inQueueDz.FreeTensor(dzLocal);
+        inQueueRc.FreeTensor(rcLocal);
+        inQueueMask.FreeTensor(maskLocal);
+    }
+
+    __aicore__ inline void CopyOut(int32_t progress)
+    {
+        AscendC::LocalTensor<float> fvLocal = outQueueFv.DeQue<float>();
+        AscendC::LocalTensor<float> dfcLocal = outQueueDfc.DeQue<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(fvGm[off], fvLocal, this->tileLength);
+        AscendC::DataCopy(dfcGm[off], dfcLocal, this->tileLength);
+        outQueueFv.FreeTensor(fvLocal);
+        outQueueDfc.FreeTensor(dfcLocal);
+    }
+
+private:
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueDx, inQueueDy, inQueueDz, inQueueRc, inQueueMask;
+    AscendC::TQue<AscendC::TPosition::VECOUT, BUFFER_NUM> outQueueFv, outQueueDfc;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bufA, bufB, bufC, bufS, bufR, bufExp, bufDenom;
+    AscendC::GlobalTensor<float> dxGm, dyGm, dzGm, rcGm, maskGm, fvGm, dfcGm;
+    uint32_t blockLength, tileNum, tileLength;
+    float k1;
+};
+
+__global__ __vector__ void d3_zero_3d_custom(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                             GM_ADDR c6, GM_ADDR c8, GM_ADDR r0,
+                                             GM_ADDR e6, GM_ADDR e8,
+                                             GM_ADDR fx, GM_ADDR fy, GM_ADDR fz,
+                                             GM_ADDR tiling)
+{
+    auto *t = (__gm__ D3TilingData *)tiling;
+    KernelD3Zero3D op;
+    op.Init(dx, dy, dz, c6, c8, r0, e6, e8, fx, fy, fz,
+            t->totalLength, t->tileNum, t->s6, t->s8, t->sr6, t->sr8);
+    op.Process();
+}
+
+__global__ __vector__ void d3_cn_custom(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                        GM_ADDR rc, GM_ADDR mask,
+                                        GM_ADDR fv, GM_ADDR dfc,
+                                        GM_ADDR tiling)
+{
+    auto *t = (__gm__ CNTilingData *)tiling;
+    KernelD3CN op;
+    op.Init(dx, dy, dz, rc, mask, fv, dfc, t->totalLength, t->tileNum, t->k1);
+    op.Process();
+}
+
+static std::vector<float> read_bin(const std::string &path, uint32_t n)
+{
+    std::vector<float> buf(n);
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs || !ifs.read(reinterpret_cast<char *>(buf.data()), n * sizeof(float))) {
+        std::cerr << "[Error] Failed to read " << path << std::endl;
+        std::exit(1);
+    }
+    return buf;
+}
+
+static void write_bin(const std::string &path, const float *data, uint32_t n)
+{
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs || !ofs.write(reinterpret_cast<const char *>(data), n * sizeof(float))) {
+        std::cerr << "[Error] Failed to write " << path << std::endl;
+        std::exit(1);
+    }
+}
+
+static int run_cn(const std::string &dir, uint32_t n, float k1)
+{
+    auto dx = read_bin(dir + "/dx.bin", n);
+    auto dy = read_bin(dir + "/dy.bin", n);
+    auto dz = read_bin(dir + "/dz.bin", n);
+    auto rc = read_bin(dir + "/rc.bin", n);
+    auto mask = read_bin(dir + "/mask.bin", n);
+
+    size_t bytes = n * sizeof(float);
+    CNTilingData tiling = {n, n / CHUNK_SIZE, k1};
+    int32_t deviceId = 0;
+    aclrtStream stream = nullptr;
+    uint8_t *fvHost = nullptr, *dfcHost = nullptr;
+    uint8_t *dxDev = nullptr, *dyDev = nullptr, *dzDev = nullptr, *rcDev = nullptr, *maskDev = nullptr;
+    uint8_t *fvDev = nullptr, *dfcDev = nullptr, *tilingDev = nullptr;
+
+    aclInit(nullptr);
+    aclrtSetDevice(deviceId);
+    aclrtCreateStream(&stream);
+    aclrtMallocHost((void **)&fvHost, bytes);
+    aclrtMallocHost((void **)&dfcHost, bytes);
+    aclrtMalloc((void **)&dxDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dyDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dzDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&rcDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&maskDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fvDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dfcDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&tilingDev, sizeof(CNTilingData), ACL_MEM_MALLOC_HUGE_FIRST);
+
+    aclrtMemcpy(dxDev, bytes, dx.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dyDev, bytes, dy.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dzDev, bytes, dz.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(rcDev, bytes, rc.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(maskDev, bytes, mask.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(tilingDev, sizeof(CNTilingData), &tiling, sizeof(CNTilingData), ACL_MEMCPY_HOST_TO_DEVICE);
+
+    d3_cn_custom<<<BLOCK_DIM, nullptr, stream>>>(
+        dxDev, dyDev, dzDev, rcDev, maskDev, fvDev, dfcDev, tilingDev);
+    aclrtSynchronizeStream(stream);
+
+    aclrtMemcpy(fvHost, bytes, fvDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(dfcHost, bytes, dfcDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    auto *fvPtr = reinterpret_cast<float *>(fvHost);
+    auto *dfcPtr = reinterpret_cast<float *>(dfcHost);
+    write_bin(dir + "/fv.bin", fvPtr, n);
+    write_bin(dir + "/dfc.bin", dfcPtr, n);
+
+    double sumFv = 0.0;
+    for (uint32_t i = 0; i < n; i++) sumFv += fvPtr[i];
+    std::cout << "[Ascend CN blockDim=" << BLOCK_DIM << " N=" << n << "] sum_fv=" << sumFv << std::endl;
+
+    aclrtFree(dxDev); aclrtFree(dyDev); aclrtFree(dzDev); aclrtFree(rcDev); aclrtFree(maskDev);
+    aclrtFree(fvDev); aclrtFree(dfcDev); aclrtFree(tilingDev);
+    aclrtFreeHost(fvHost); aclrtFreeHost(dfcHost);
+    aclrtDestroyStream(stream);
+    aclrtResetDevice(deviceId);
+    aclFinalize();
+    return 0;
+}
+
+static int run_disp(const std::string &dir, uint32_t n, float s6, float s8, float sr6, float sr8)
+{
+    auto dx = read_bin(dir + "/dx.bin", n);
+    auto dy = read_bin(dir + "/dy.bin", n);
+    auto dz = read_bin(dir + "/dz.bin", n);
+    auto c6 = read_bin(dir + "/c6.bin", n);
+    auto c8 = read_bin(dir + "/c8.bin", n);
+    auto r0 = read_bin(dir + "/r0.bin", n);
+
+    size_t bytes = n * sizeof(float);
+    D3TilingData tiling = {n, n / CHUNK_SIZE, s6, s8, sr6, sr8};
+    int32_t deviceId = 0;
+    aclrtStream stream = nullptr;
+
+    uint8_t *e6Host = nullptr, *e8Host = nullptr, *fxHost = nullptr, *fyHost = nullptr, *fzHost = nullptr;
+    uint8_t *dxDev = nullptr, *dyDev = nullptr, *dzDev = nullptr;
+    uint8_t *c6Dev = nullptr, *c8Dev = nullptr, *r0Dev = nullptr;
+    uint8_t *e6Dev = nullptr, *e8Dev = nullptr, *fxDev = nullptr, *fyDev = nullptr, *fzDev = nullptr;
+    uint8_t *tilingDev = nullptr;
+
+    aclInit(nullptr);
+    aclrtSetDevice(deviceId);
+    aclrtCreateStream(&stream);
+
+    aclrtMallocHost((void **)&e6Host, bytes);
+    aclrtMallocHost((void **)&e8Host, bytes);
+    aclrtMallocHost((void **)&fxHost, bytes);
+    aclrtMallocHost((void **)&fyHost, bytes);
+    aclrtMallocHost((void **)&fzHost, bytes);
+
+    aclrtMalloc((void **)&dxDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dyDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dzDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c6Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c8Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&r0Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&e6Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&e8Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fxDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fyDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fzDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&tilingDev, sizeof(D3TilingData), ACL_MEM_MALLOC_HUGE_FIRST);
+
+    aclrtMemcpy(dxDev, bytes, dx.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dyDev, bytes, dy.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dzDev, bytes, dz.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c6Dev, bytes, c6.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c8Dev, bytes, c8.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(r0Dev, bytes, r0.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(tilingDev, sizeof(D3TilingData), &tiling, sizeof(D3TilingData), ACL_MEMCPY_HOST_TO_DEVICE);
+
+    d3_zero_3d_custom<<<BLOCK_DIM, nullptr, stream>>>(
+        dxDev, dyDev, dzDev, c6Dev, c8Dev, r0Dev,
+        e6Dev, e8Dev, fxDev, fyDev, fzDev, tilingDev);
+    aclrtSynchronizeStream(stream);
+
+    aclrtMemcpy(e6Host, bytes, e6Dev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(e8Host, bytes, e8Dev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fxHost, bytes, fxDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fyHost, bytes, fyDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fzHost, bytes, fzDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+
+    auto *e6Ptr = reinterpret_cast<float *>(e6Host);
+    auto *e8Ptr = reinterpret_cast<float *>(e8Host);
+    auto *fxPtr = reinterpret_cast<float *>(fxHost);
+    auto *fyPtr = reinterpret_cast<float *>(fyHost);
+    auto *fzPtr = reinterpret_cast<float *>(fzHost);
+
+    write_bin(dir + "/e6.bin", e6Ptr, n);
+    write_bin(dir + "/e8.bin", e8Ptr, n);
+    write_bin(dir + "/fx.bin", fxPtr, n);
+    write_bin(dir + "/fy.bin", fyPtr, n);
+    write_bin(dir + "/fz.bin", fzPtr, n);
+
+    double sumE6 = 0.0, sumE8 = 0.0;
+    for (uint32_t i = 0; i < n; i++) { sumE6 += e6Ptr[i]; sumE8 += e8Ptr[i]; }
+    std::cout << "[Ascend blockDim=" << BLOCK_DIM << " N=" << n << "] "
+              << "E6(eV)=" << (sumE6 * HARTREE_TO_EV)
+              << "  E8(eV)=" << (sumE8 * HARTREE_TO_EV)
+              << "  Edisp(eV)=" << ((sumE6 + sumE8) * HARTREE_TO_EV) << std::endl;
+
+    aclrtFree(dxDev); aclrtFree(dyDev); aclrtFree(dzDev);
+    aclrtFree(c6Dev); aclrtFree(c8Dev); aclrtFree(r0Dev);
+    aclrtFree(e6Dev); aclrtFree(e8Dev); aclrtFree(fxDev); aclrtFree(fyDev); aclrtFree(fzDev);
+    aclrtFree(tilingDev);
+    aclrtFreeHost(e6Host); aclrtFreeHost(e8Host);
+    aclrtFreeHost(fxHost); aclrtFreeHost(fyHost); aclrtFreeHost(fzHost);
+    aclrtDestroyStream(stream);
+    aclrtResetDevice(deviceId);
+    aclFinalize();
+    return 0;
+}
+
+
+struct Vec3 {
+    double x, y, z;
+};
+
+struct D3Params {
+    double autoa, rytoev, autoev;
+    int nElem;
+    std::map<std::string, int> sym2idx;
+    std::map<int, int> z2idx;
+    std::vector<int> mxc;
+    std::vector<double> r2r4, rcov, r0Bohr;
+    struct C6Entry { double c6, cn1, cn2; bool valid; };
+    std::vector<C6Entry> c6Tab;
+
+    int c6Idx(int ti, int tj, int i, int j) const {
+        return (((ti * nElem + tj) * 5) + i) * 5 + j;
+    }
+};
+
+static double exp_neg(double x) {
+    if (x <= -700.0) return 0.0;
+    if (x >= 0.0) return 1.0;
+    constexpr double LN2 = 0.69314718055994530941723212145818;
+    int k = static_cast<int>(-x / LN2 + 0.5);
+    double r = x + static_cast<double>(k) * LN2;
+    double sum = 1.0, term = 1.0;
+    for (int m = 1; m <= 16; m++) {
+        term *= r / static_cast<double>(m);
+        sum += term;
+    }
+    double base = 0.5;
+    while (k > 0) {
+        if (k & 1) sum *= base;
+        k >>= 1;
+        if (k > 0) base *= base;
+    }
+    return sum;
+}
+
+static double cbrt_pos(double v) {
+    if (v <= 0.0) return 0.0;
+    double x = (v > 1.0) ? (v / 3.0) : v;
+    for (int i = 0; i < 40; i++) x = (2.0 * x + v / (x * x)) / 3.0;
+    return x;
+}
+
+static Vec3 cross3(const Vec3 &a, const Vec3 &b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+static double dot3(const Vec3 &a, const Vec3 &b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static D3Params load_params_txt(const std::string &path) {
+    std::ifstream ifs(path);
+    if (!ifs) {
+        std::cerr << "[Error] Failed to open " << path << std::endl;
+        std::exit(1);
+    }
+    D3Params p;
+    ifs >> p.autoa >> p.rytoev >> p.autoev >> p.nElem;
+    p.mxc.resize(p.nElem);
+    p.r2r4.resize(p.nElem);
+    p.rcov.resize(p.nElem);
+    for (int i = 0; i < p.nElem; i++) {
+        int z;
+        std::string sym;
+        ifs >> z >> sym >> p.mxc[i] >> p.r2r4[i] >> p.rcov[i];
+        p.sym2idx[sym] = i;
+        p.z2idx[z] = i;
+    }
+    p.r0Bohr.resize(p.nElem * p.nElem);
+    for (int i = 0; i < p.nElem; i++) {
+        for (int j = 0; j < p.nElem; j++) {
+            double v;
+            ifs >> v;
+            p.r0Bohr[i * p.nElem + j] = v / p.autoa;
+        }
+    }
+    p.c6Tab.assign(p.nElem * p.nElem * 25, {0.0, 0.0, 0.0, false});
+    int nC6 = 0;
+    ifs >> nC6;
+    for (int n = 0; n < nC6; n++) {
+        int zi, zj, iadr, jadr;
+        double c6, cn1, cn2;
+        ifs >> zi >> zj >> iadr >> jadr >> c6 >> cn1 >> cn2;
+        int ti = p.z2idx.at(zi), tj = p.z2idx.at(zj);
+        p.c6Tab[p.c6Idx(ti, tj, iadr - 1, jadr - 1)] = {c6, cn1, cn2, true};
+        p.c6Tab[p.c6Idx(tj, ti, jadr - 1, iadr - 1)] = {c6, cn2, cn1, true};
+    }
+    return p;
+}
+
+static void read_poscar_bohr(const std::string &path, const D3Params &p,
+                             std::vector<int> &types, Vec3 lat[3], std::vector<Vec3> &xyz) {
+    std::ifstream ifs(path);
+    if (!ifs) {
+        std::cerr << "[Error] Failed to open " << path << std::endl;
+        std::exit(1);
+    }
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.find_first_not_of(" \t\r\n") != std::string::npos) lines.push_back(line);
+    }
+    double scale = std::stod(lines[1]);
+    for (int i = 0; i < 3; i++) {
+        std::istringstream iss(lines[2 + i]);
+        iss >> lat[i].x >> lat[i].y >> lat[i].z;
+    }
+    double det = dot3(lat[0], cross3(lat[1], lat[2]));
+    double factor = (scale < 0.0) ? cbrt_pos(-scale / std::fabs(det)) : scale;
+    for (int i = 0; i < 3; i++) {
+        lat[i].x *= factor; lat[i].y *= factor; lat[i].z *= factor;
+    }
+    std::istringstream sIss(lines[5]), cIss(lines[6]);
+    std::string sym;
+    int cnt;
+    types.clear();
+    while (sIss >> sym && cIss >> cnt) {
+        int ti = p.sym2idx.at(sym);
+        for (int k = 0; k < cnt; k++) types.push_back(ti);
+    }
+    size_t idx = 7;
+    if (lines[idx].find_first_not_of(" \t") != std::string::npos) {
+        char ch = lines[idx][lines[idx].find_first_not_of(" \t")];
+        if (ch == 's' || ch == 'S') idx++;
+    }
+    char modeCh = lines[idx][lines[idx].find_first_not_of(" \t")];
+    bool isCart = (modeCh == 'c' || modeCh == 'C' || modeCh == 'k' || modeCh == 'K');
+    idx++;
+    xyz.resize(types.size());
+    for (size_t i = 0; i < types.size(); i++) {
+        std::istringstream iss(lines[idx + i]);
+        double a, b, c;
+        iss >> a >> b >> c;
+        Vec3 v;
+        if (isCart) {
+            v = {a * factor, b * factor, c * factor};
+        } else {
+            v = {a * lat[0].x + b * lat[1].x + c * lat[2].x,
+                 a * lat[0].y + b * lat[1].y + c * lat[2].y,
+                 a * lat[0].z + b * lat[1].z + c * lat[2].z};
+        }
+        xyz[i] = {v.x / p.autoa, v.y / p.autoa, v.z / p.autoa};
+    }
+    for (int i = 0; i < 3; i++) {
+        lat[i].x /= p.autoa; lat[i].y /= p.autoa; lat[i].z /= p.autoa;
+    }
+}
+
+static void get_c6_deriv(const D3Params &p, int ti, int tj, double nci, double ncj,
+                         double &c6Out, double &dci, double &dcj) {
+    constexpr double K3 = -4.0;
+    double rsum = 0.0, csum = 0.0, drsi = 0.0, dcsi = 0.0, drsj = 0.0, dcsj = 0.0;
+    double c6mem = -1.0e99, rSave = 1.0e90;
+    for (int i = 0; i < p.mxc[ti]; i++) {
+        for (int j = 0; j < p.mxc[tj]; j++) {
+            const auto &e = p.c6Tab[p.c6Idx(ti, tj, i, j)];
+            if (e.valid && e.c6 > 0.0) {
+                double di = e.cn1 - nci, dj = e.cn2 - ncj;
+                double r = di * di + dj * dj;
+                if (r < rSave) { rSave = r; c6mem = e.c6; }
+                double w = exp_neg(K3 * r);
+                rsum += w; csum += w * e.c6;
+                double dwi = -2.0 * K3 * di * w;
+                double dwj = -2.0 * K3 * dj * w;
+                drsi += dwi; dcsi += dwi * e.c6;
+                drsj += dwj; dcsj += dwj * e.c6;
+            }
+        }
+    }
+    if (rsum > 1.0e-99) {
+        c6Out = csum / rsum;
+        dci = (dcsi - c6Out * drsi) / rsum;
+        dcj = (dcsj - c6Out * drsj) / rsum;
+    } else {
+        c6Out = c6mem; dci = 0.0; dcj = 0.0;
+    }
+}
+
+struct PairList {
+    std::vector<double> dx, dy, dz;
+    std::vector<int32_t> ii, jj;
+};
+
+static PairList build_unordered_pairs(const std::vector<Vec3> &xyz, const Vec3 lat[3], double rCutBohr) {
+    double det = dot3(lat[0], cross3(lat[1], lat[2]));
+    Vec3 rec[3] = {cross3(lat[1], lat[2]), cross3(lat[2], lat[0]), cross3(lat[0], lat[1])};
+    int rep[3];
+    for (int m = 0; m < 3; m++) {
+        double valSq = (rCutBohr * rCutBohr) * dot3(rec[m], rec[m]) / (det * det);
+        int k = 0;
+        while (static_cast<double>(k) * static_cast<double>(k) <= valSq && k < 1000) k++;
+        rep[m] = k;
+    }
+    double thr = rCutBohr * rCutBohr;
+    int nAtoms = static_cast<int>(xyz.size());
+    PairList pl;
+    for (int tx = -rep[0]; tx <= rep[0]; tx++) {
+        for (int ty = -rep[1]; ty <= rep[1]; ty++) {
+            for (int tz = -rep[2]; tz <= rep[2]; tz++) {
+                bool isPos = (tx > 0) || (tx == 0 && ty > 0) || (tx == 0 && ty == 0 && tz > 0);
+                double px = tx * lat[0].x + ty * lat[1].x + tz * lat[2].x;
+                double py = tx * lat[0].y + ty * lat[1].y + tz * lat[2].y;
+                double pz = tx * lat[0].z + ty * lat[1].z + tz * lat[2].z;
+                for (int i = 0; i < nAtoms; i++) {
+                    for (int j = i; j < nAtoms; j++) {
+                        if (i == j && !isPos) continue;
+                        double dx = xyz[j].x - xyz[i].x + px;
+                        double dy = xyz[j].y - xyz[i].y + py;
+                        double dz = xyz[j].z - xyz[i].z + pz;
+                        if (dx * dx + dy * dy + dz * dz <= thr) {
+                            pl.dx.push_back(dx);
+                            pl.dy.push_back(dy);
+                            pl.dz.push_back(dz);
+                            pl.ii.push_back(i);
+                            pl.jj.push_back(j);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return pl;
+}
+
+static int run_pipeline(const std::string &poscarPath, const std::string &paramsPath,
+                        double rcutAng, double rcnAng, const std::string &outForcesPath) {
+    constexpr float K1 = 16.0f, S6 = 1.0f, S8 = 0.722f, SR6 = 1.217f, SR8 = 1.0f;
+    D3Params p = load_params_txt(paramsPath);
+    std::vector<int> types;
+    Vec3 lat[3];
+    std::vector<Vec3> xyz;
+    read_poscar_bohr(poscarPath, p, types, lat, xyz);
+    int nAtoms = static_cast<int>(xyz.size());
+
+    // 1. 构建 CN 近邻对（若 rcut == rcn 可直接复用）
+    PairList cnPairs = build_unordered_pairs(xyz, lat, rcnAng / p.autoa);
+    uint32_t realCn = static_cast<uint32_t>(cnPairs.dx.size());
+    uint32_t padCn = std::max<uint32_t>(CHUNK_SIZE, ((realCn + CHUNK_SIZE - 1) / CHUNK_SIZE) * CHUNK_SIZE);
+
+    std::vector<float> cnDx(padCn, 10.0f), cnDy(padCn, 0.0f), cnDz(padCn, 0.0f);
+    std::vector<float> cnRc(padCn, 0.0f), cnMask(padCn, 0.0f);
+    for (uint32_t k = 0; k < realCn; k++) {
+        cnDx[k] = static_cast<float>(cnPairs.dx[k]);
+        cnDy[k] = static_cast<float>(cnPairs.dy[k]);
+        cnDz[k] = static_cast<float>(cnPairs.dz[k]);
+        cnRc[k] = static_cast<float>(p.rcov[types[cnPairs.ii[k]]] + p.rcov[types[cnPairs.jj[k]]]);
+        cnMask[k] = 1.0f;
+    }
+
+    int32_t deviceId = 0;
+    aclrtStream stream = nullptr;
+    aclInit(nullptr);
+    aclrtSetDevice(deviceId);
+    aclrtCreateStream(&stream);
+
+    // 2. 在同一个 NPU 会话中运行 KernelD3CN
+    size_t cnBytes = padCn * sizeof(float);
+    CNTilingData cnTiling = {padCn, padCn / CHUNK_SIZE, K1};
+    uint8_t *fvHost = nullptr, *dfcHost = nullptr;
+    uint8_t *cnDxD = nullptr, *cnDyD = nullptr, *cnDzD = nullptr, *cnRcD = nullptr, *cnMaskD = nullptr;
+    uint8_t *fvD = nullptr, *dfcD = nullptr, *cnTileD = nullptr;
+
+    aclrtMallocHost((void **)&fvHost, cnBytes);
+    aclrtMallocHost((void **)&dfcHost, cnBytes);
+    aclrtMalloc((void **)&cnDxD, cnBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&cnDyD, cnBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&cnDzD, cnBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&cnRcD, cnBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&cnMaskD, cnBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fvD, cnBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dfcD, cnBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&cnTileD, sizeof(CNTilingData), ACL_MEM_MALLOC_HUGE_FIRST);
+
+    aclrtMemcpy(cnDxD, cnBytes, cnDx.data(), cnBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(cnDyD, cnBytes, cnDy.data(), cnBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(cnDzD, cnBytes, cnDz.data(), cnBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(cnRcD, cnBytes, cnRc.data(), cnBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(cnMaskD, cnBytes, cnMask.data(), cnBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(cnTileD, sizeof(CNTilingData), &cnTiling, sizeof(CNTilingData), ACL_MEMCPY_HOST_TO_DEVICE);
+
+    d3_cn_custom<<<BLOCK_DIM, nullptr, stream>>>(cnDxD, cnDyD, cnDzD, cnRcD, cnMaskD, fvD, dfcD, cnTileD);
+    aclrtSynchronizeStream(stream);
+
+    aclrtMemcpy(fvHost, cnBytes, fvD, cnBytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(dfcHost, cnBytes, dfcD, cnBytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    std::vector<float> fvArr(reinterpret_cast<float *>(fvHost), reinterpret_cast<float *>(fvHost) + realCn);
+    std::vector<float> dfcArr(reinterpret_cast<float *>(dfcHost), reinterpret_cast<float *>(dfcHost) + realCn);
+
+    aclrtFree(cnDxD); aclrtFree(cnDyD); aclrtFree(cnDzD); aclrtFree(cnRcD); aclrtFree(cnMaskD);
+    aclrtFree(fvD); aclrtFree(dfcD); aclrtFree(cnTileD);
+    aclrtFreeHost(fvHost); aclrtFreeHost(dfcHost);
+
+    // 3. Host 端归约 CN，并生成 N×N 的 C6、dC6/dCN、C8、R0 表
+    std::vector<double> cn(nAtoms, 0.0);
+    for (uint32_t k = 0; k < realCn; k++) {
+        cn[cnPairs.ii[k]] += fvArr[k];
+        cn[cnPairs.jj[k]] += fvArr[k];
+    }
+    auto [cnMinIt, cnMaxIt] = std::minmax_element(cn.begin(), cn.end());
+
+    std::vector<double> c6Mat(nAtoms * nAtoms), c8Mat(nAtoms * nAtoms), r0Mat(nAtoms * nAtoms);
+    std::vector<double> dciMat(nAtoms * nAtoms), dcjMat(nAtoms * nAtoms);
+    for (int i = 0; i < nAtoms; i++) {
+        int ti = types[i];
+        for (int j = i; j < nAtoms; j++) {
+            int tj = types[j];
+            double c6v, dci, dcj;
+            get_c6_deriv(p, ti, tj, cn[i], cn[j], c6v, dci, dcj);
+            double c8v = 3.0 * c6v * p.r2r4[ti] * p.r2r4[tj];
+            double r0v = p.r0Bohr[ti * p.nElem + tj];
+            c6Mat[i * nAtoms + j] = c6Mat[j * nAtoms + i] = c6v;
+            c8Mat[i * nAtoms + j] = c8Mat[j * nAtoms + i] = c8v;
+            r0Mat[i * nAtoms + j] = r0Mat[j * nAtoms + i] = r0v;
+            dciMat[i * nAtoms + j] = dci; dcjMat[i * nAtoms + j] = dcj;
+            dciMat[j * nAtoms + i] = dcj; dcjMat[j * nAtoms + i] = dci;
+        }
+    }
+
+    // 4. 准备色散原子对并在同一会话运行 KernelD3Zero3D
+    const bool sameList = (std::fabs(rcutAng - rcnAng) < 1e-9);
+    PairList vdwOwned;
+    const PairList &vp = sameList ? cnPairs : (vdwOwned = build_unordered_pairs(xyz, lat, rcutAng / p.autoa));
+    uint32_t realV = static_cast<uint32_t>(vp.dx.size());
+    uint32_t padV = std::max<uint32_t>(CHUNK_SIZE, ((realV + CHUNK_SIZE - 1) / CHUNK_SIZE) * CHUNK_SIZE);
+
+    std::vector<float> vDx(padV, 10.0f), vDy(padV, 0.0f), vDz(padV, 0.0f);
+    std::vector<float> vC6(padV, 0.0f), vC8(padV, 0.0f), vR0(padV, 1.0f);
+    for (uint32_t k = 0; k < realV; k++) {
+        int m = vp.ii[k] * nAtoms + vp.jj[k];
+        vDx[k] = static_cast<float>(vp.dx[k]);
+        vDy[k] = static_cast<float>(vp.dy[k]);
+        vDz[k] = static_cast<float>(vp.dz[k]);
+        vC6[k] = static_cast<float>(c6Mat[m]);
+        vC8[k] = static_cast<float>(c8Mat[m]);
+        vR0[k] = static_cast<float>(r0Mat[m]);
+    }
+
+    size_t vBytes = padV * sizeof(float);
+    D3TilingData dTiling = {padV, padV / CHUNK_SIZE, S6, S8, SR6, SR8};
+    uint8_t *e6H = nullptr, *e8H = nullptr, *fxH = nullptr, *fyH = nullptr, *fzH = nullptr;
+    uint8_t *dxD = nullptr, *dyD = nullptr, *dzD = nullptr, *c6D = nullptr, *c8D = nullptr, *r0D = nullptr;
+    uint8_t *e6D = nullptr, *e8D = nullptr, *fxD = nullptr, *fyD = nullptr, *fzD = nullptr, *dTileD = nullptr;
+
+    aclrtMallocHost((void **)&e6H, vBytes);
+    aclrtMallocHost((void **)&e8H, vBytes);
+    aclrtMallocHost((void **)&fxH, vBytes);
+    aclrtMallocHost((void **)&fyH, vBytes);
+    aclrtMallocHost((void **)&fzH, vBytes);
+    aclrtMalloc((void **)&dxD, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dyD, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dzD, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c6D, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c8D, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&r0D, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&e6D, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&e8D, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fxD, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fyD, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fzD, vBytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dTileD, sizeof(D3TilingData), ACL_MEM_MALLOC_HUGE_FIRST);
+
+    aclrtMemcpy(dxD, vBytes, vDx.data(), vBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dyD, vBytes, vDy.data(), vBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dzD, vBytes, vDz.data(), vBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c6D, vBytes, vC6.data(), vBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c8D, vBytes, vC8.data(), vBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(r0D, vBytes, vR0.data(), vBytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dTileD, sizeof(D3TilingData), &dTiling, sizeof(D3TilingData), ACL_MEMCPY_HOST_TO_DEVICE);
+
+    d3_zero_3d_custom<<<BLOCK_DIM, nullptr, stream>>>(
+        dxD, dyD, dzD, c6D, c8D, r0D, e6D, e8D, fxD, fyD, fzD, dTileD);
+    aclrtSynchronizeStream(stream);
+
+    aclrtMemcpy(e6H, vBytes, e6D, vBytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(e8H, vBytes, e8D, vBytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fxH, vBytes, fxD, vBytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fyH, vBytes, fyD, vBytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fzH, vBytes, fzD, vBytes, ACL_MEMCPY_DEVICE_TO_HOST);
+
+    auto *e6P = reinterpret_cast<float *>(e6H);
+    auto *e8P = reinterpret_cast<float *>(e8H);
+    auto *fxP = reinterpret_cast<float *>(fxH);
+    auto *fyP = reinterpret_cast<float *>(fyH);
+    auto *fzP = reinterpret_cast<float *>(fzH);
+
+    // 5. 归约 E6、E8、Edisp 与完整受力（直接力 + CN 链式力）
+    double sumE6 = 0.0, sumE8 = 0.0;
+    std::vector<double> dE_dCN(nAtoms, 0.0);
+    std::vector<Vec3> fDir(nAtoms, {0.0, 0.0, 0.0}), fCn(nAtoms, {0.0, 0.0, 0.0});
+    for (uint32_t k = 0; k < realV; k++) {
+        int i = vp.ii[k], j = vp.jj[k];
+        sumE6 += e6P[k];
+        sumE8 += e8P[k];
+        double ep = static_cast<double>(e6P[k]) + static_cast<double>(e8P[k]);
+        double c6v = c6Mat[i * nAtoms + j];
+        if (c6v > 0.0) {
+            double dedc6 = ep / c6v;
+            dE_dCN[i] += dedc6 * dciMat[i * nAtoms + j];
+            dE_dCN[j] += dedc6 * dcjMat[i * nAtoms + j];
+        }
+        fDir[j].x += fxP[k]; fDir[j].y += fyP[k]; fDir[j].z += fzP[k];
+        fDir[i].x -= fxP[k]; fDir[i].y -= fyP[k]; fDir[i].z -= fzP[k];
+    }
+    for (uint32_t k = 0; k < realCn; k++) {
+        int i = cnPairs.ii[k], j = cnPairs.jj[k];
+        if (i == j) continue;
+        double coef = (dE_dCN[i] + dE_dCN[j]) * static_cast<double>(dfcArr[k]);
+        double cx = coef * cnPairs.dx[k], cy = coef * cnPairs.dy[k], cz = coef * cnPairs.dz[k];
+        fCn[j].x += cx; fCn[j].y += cy; fCn[j].z += cz;
+        fCn[i].x -= cx; fCn[i].y -= cy; fCn[i].z -= cz;
+    }
+
+    double fScale = p.autoev / p.autoa;
+    double maxDir = 0.0, maxCn = 0.0, maxTot = 0.0;
+    Vec3 drift = {0.0, 0.0, 0.0};
+    std::ofstream ofs(outForcesPath);
+    ofs << std::setprecision(10);
+    for (int i = 0; i < nAtoms; i++) {
+        double fx = (fDir[i].x + fCn[i].x) * fScale;
+        double fy = (fDir[i].y + fCn[i].y) * fScale;
+        double fz = (fDir[i].z + fCn[i].z) * fScale;
+        ofs << fx << " " << fy << " " << fz << "\n";
+        maxDir = std::max({maxDir, std::fabs(fDir[i].x * fScale), std::fabs(fDir[i].y * fScale), std::fabs(fDir[i].z * fScale)});
+        maxCn = std::max({maxCn, std::fabs(fCn[i].x * fScale), std::fabs(fCn[i].y * fScale), std::fabs(fCn[i].z * fScale)});
+        maxTot = std::max({maxTot, std::fabs(fx), std::fabs(fy), std::fabs(fz)});
+        drift.x += fx; drift.y += fy; drift.z += fz;
+    }
+
+    std::cout << std::fixed << std::setprecision(6)
+              << "[Pipe " << poscarPath << " blockDim=" << BLOCK_DIM
+              << " rcn=" << rcnAng << "A(" << realCn << ") rcut=" << rcutAng << "A(" << realV << ")]\n"
+              << "  CN range: [" << *cnMinIt << ", " << *cnMaxIt << "]\n"
+              << "  E6(eV)=" << (sumE6 * p.autoev)
+              << "  E8(eV)=" << (sumE8 * p.autoev)
+              << "  Edisp(eV)=" << ((sumE6 + sumE8) * p.autoev) << "\n"
+              << "  max|F_direct|=" << maxDir << "  max|F_CN|=" << maxCn
+              << "  max|F_total|=" << maxTot << " (eV/A)\n"
+              << std::scientific << std::setprecision(2)
+              << "  net_drift=(" << drift.x << ", " << drift.y << ", " << drift.z << ") eV/A -> " << outForcesPath << std::endl;
+
+    aclrtFree(dxD); aclrtFree(dyD); aclrtFree(dzD); aclrtFree(c6D); aclrtFree(c8D); aclrtFree(r0D);
+    aclrtFree(e6D); aclrtFree(e8D); aclrtFree(fxD); aclrtFree(fyD); aclrtFree(fzD); aclrtFree(dTileD);
+    aclrtFreeHost(e6H); aclrtFreeHost(e8H); aclrtFreeHost(fxH); aclrtFreeHost(fyH); aclrtFreeHost(fzH);
+    aclrtDestroyStream(stream);
+    aclrtResetDevice(deviceId);
+    aclFinalize();
+    return 0;
+}
+
+int32_t main(int argc, char *argv[])
+{
+    std::string dir = (argc > 1) ? argv[1] : "./d3_data";
+    std::string mode = (argc > 2) ? argv[2] : "disp";
+    if (mode == "pipe") {
+        std::string params = (argc > 3) ? argv[3] : "d3_params.txt";
+        double rcut = (argc > 4) ? std::stod(argv[4]) : 6.0;
+        double rcn = (argc > 5) ? std::stod(argv[5]) : 6.0;
+        std::string outF = (argc > 6) ? argv[6] : "d3_forces_pipe.txt";
+        return run_pipeline(dir, params, rcut, rcn, outF);
+    }
+    uint32_t n = 0;
+    float p0 = 1.0f, p1 = 0.722f, p2 = 1.217f, p3 = 1.0f;
+    {
+        std::ifstream mf(dir + "/meta.txt");
+        if (!(mf >> n >> p0 >> p1 >> p2 >> p3)) {
+            std::cerr << "[Error] Failed to read " << dir << "/meta.txt" << std::endl;
+            return 1;
+        }
+    }
+    if (n == 0 || (n % CHUNK_SIZE) != 0) {
+        std::cerr << "[Error] N must be a positive multiple of " << CHUNK_SIZE << ", got " << n << std::endl;
+        return 1;
+    }
+    return (mode == "cn") ? run_cn(dir, n, p0) : run_disp(dir, n, p0, p1, p2, p3);
+}

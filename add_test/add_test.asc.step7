@@ -1,0 +1,606 @@
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+#include "acl/acl.h"
+#include "kernel_operator.h"
+
+constexpr int32_t BUFFER_NUM = 2;
+constexpr uint32_t BLOCK_DIM = 4;
+constexpr uint32_t TILE_LEN = 128;
+constexpr uint32_t CHUNK_SIZE = BLOCK_DIM * BUFFER_NUM * TILE_LEN; // 1024
+constexpr double HARTREE_TO_EV = 27.211652; // 2 * RYTOEV from VASP constant
+
+struct D3TilingData {
+    uint32_t totalLength;
+    uint32_t tileNum;
+    float s6;
+    float s8;
+    float sr6;
+    float sr8;
+};
+
+struct CNTilingData {
+    uint32_t totalLength;
+    uint32_t tileNum;
+    float k1;
+};
+
+class KernelD3Zero3D {
+public:
+    __aicore__ inline KernelD3Zero3D() {}
+    __aicore__ inline void Init(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                GM_ADDR c6, GM_ADDR c8, GM_ADDR r0,
+                                GM_ADDR e6, GM_ADDR e8,
+                                GM_ADDR fx, GM_ADDR fy, GM_ADDR fz,
+                                uint32_t totalLength, uint32_t tileNum,
+                                float s6, float s8, float sr6, float sr8)
+    {
+        ASSERT(AscendC::GetBlockNum() != 0 && "block dim can not be zero!");
+        this->blockLength = totalLength / AscendC::GetBlockNum();
+        this->tileNum = tileNum;
+        ASSERT(tileNum != 0 && "tile num can not be zero!");
+        this->tileLength = this->blockLength / tileNum / BUFFER_NUM;
+        this->s6 = s6;
+        this->s8 = s8;
+        this->sr6 = sr6;
+        this->sr8 = sr8;
+
+        uint32_t offset = this->blockLength * AscendC::GetBlockIdx();
+        dxGm.SetGlobalBuffer((__gm__ float *)dx + offset, this->blockLength);
+        dyGm.SetGlobalBuffer((__gm__ float *)dy + offset, this->blockLength);
+        dzGm.SetGlobalBuffer((__gm__ float *)dz + offset, this->blockLength);
+        c6Gm.SetGlobalBuffer((__gm__ float *)c6 + offset, this->blockLength);
+        c8Gm.SetGlobalBuffer((__gm__ float *)c8 + offset, this->blockLength);
+        r0Gm.SetGlobalBuffer((__gm__ float *)r0 + offset, this->blockLength);
+        e6Gm.SetGlobalBuffer((__gm__ float *)e6 + offset, this->blockLength);
+        e8Gm.SetGlobalBuffer((__gm__ float *)e8 + offset, this->blockLength);
+        fxGm.SetGlobalBuffer((__gm__ float *)fx + offset, this->blockLength);
+        fyGm.SetGlobalBuffer((__gm__ float *)fy + offset, this->blockLength);
+        fzGm.SetGlobalBuffer((__gm__ float *)fz + offset, this->blockLength);
+
+        uint32_t tileBytes = this->tileLength * sizeof(float);
+        pipe.InitBuffer(inQueueDx, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDy, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDz, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueC6, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueC8, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueR0, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueE6, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueE8, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFx, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFy, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFz, BUFFER_NUM, tileBytes);
+
+        pipe.InitBuffer(bufA, tileBytes);
+        pipe.InitBuffer(bufB, tileBytes);
+        pipe.InitBuffer(bufC, tileBytes);
+        pipe.InitBuffer(bufD, tileBytes);
+        pipe.InitBuffer(bufE, tileBytes);
+        pipe.InitBuffer(bufF, tileBytes);
+        pipe.InitBuffer(bufG, tileBytes);
+        pipe.InitBuffer(bufS, tileBytes);
+    }
+
+    __aicore__ inline void Process()
+    {
+        int32_t loopCount = this->tileNum * BUFFER_NUM;
+        for (int32_t i = 0; i < loopCount; i++) {
+            CopyIn(i);
+            Compute();
+            CopyOut(i);
+        }
+    }
+
+private:
+    __aicore__ inline void CopyIn(int32_t progress)
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.AllocTensor<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.AllocTensor<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.AllocTensor<float>();
+        AscendC::LocalTensor<float> c6Local = inQueueC6.AllocTensor<float>();
+        AscendC::LocalTensor<float> c8Local = inQueueC8.AllocTensor<float>();
+        AscendC::LocalTensor<float> r0Local = inQueueR0.AllocTensor<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(dxLocal, dxGm[off], this->tileLength);
+        AscendC::DataCopy(dyLocal, dyGm[off], this->tileLength);
+        AscendC::DataCopy(dzLocal, dzGm[off], this->tileLength);
+        AscendC::DataCopy(c6Local, c6Gm[off], this->tileLength);
+        AscendC::DataCopy(c8Local, c8Gm[off], this->tileLength);
+        AscendC::DataCopy(r0Local, r0Gm[off], this->tileLength);
+        inQueueDx.EnQue(dxLocal);
+        inQueueDy.EnQue(dyLocal);
+        inQueueDz.EnQue(dzLocal);
+        inQueueC6.EnQue(c6Local);
+        inQueueC8.EnQue(c8Local);
+        inQueueR0.EnQue(r0Local);
+    }
+
+    __aicore__ inline void Compute()
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.DeQue<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.DeQue<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.DeQue<float>();
+        AscendC::LocalTensor<float> c6Local = inQueueC6.DeQue<float>();
+        AscendC::LocalTensor<float> c8Local = inQueueC8.DeQue<float>();
+        AscendC::LocalTensor<float> r0Local = inQueueR0.DeQue<float>();
+        AscendC::LocalTensor<float> e6Local = outQueueE6.AllocTensor<float>();
+        AscendC::LocalTensor<float> e8Local = outQueueE8.AllocTensor<float>();
+        AscendC::LocalTensor<float> fxLocal = outQueueFx.AllocTensor<float>();
+        AscendC::LocalTensor<float> fyLocal = outQueueFy.AllocTensor<float>();
+        AscendC::LocalTensor<float> fzLocal = outQueueFz.AllocTensor<float>();
+
+        AscendC::LocalTensor<float> tA = bufA.Get<float>();
+        AscendC::LocalTensor<float> tB = bufB.Get<float>();
+        AscendC::LocalTensor<float> tC = bufC.Get<float>();
+        AscendC::LocalTensor<float> tD = bufD.Get<float>();
+        AscendC::LocalTensor<float> tE = bufE.Get<float>();
+        AscendC::LocalTensor<float> tF = bufF.Get<float>();
+        AscendC::LocalTensor<float> tG = bufG.Get<float>();
+        AscendC::LocalTensor<float> tS = bufS.Get<float>();
+        uint32_t len = this->tileLength;
+
+        AscendC::Mul(tA, dxLocal, dxLocal, len);
+        AscendC::Mul(tB, dyLocal, dyLocal, len);
+        AscendC::Add(tC, tA, tB, len);
+        AscendC::Mul(tA, dzLocal, dzLocal, len);
+        AscendC::Add(tS, tC, tA, len);
+
+        AscendC::Muls(tA, r0Local, this->sr6, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Div(tA, tB, tS, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Mul(tC, tB, tB, len);
+        AscendC::Mul(tD, tC, tB, len);
+        AscendC::Mul(tC, tD, tA, len);
+        AscendC::Muls(tB, tC, 6.0f, len);
+        AscendC::Adds(tC, tB, 1.0f, len);
+        AscendC::Div(tG, tB, tC, len);
+
+        AscendC::Mul(tA, tS, tS, len);
+        AscendC::Mul(tB, tA, tS, len);
+        AscendC::Mul(tD, tB, tC, len);
+        AscendC::Div(tB, c6Local, tD, len);
+        AscendC::Muls(tE, tB, this->s6, len);
+        AscendC::Muls(e6Local, tE, -1.0f, len);
+
+        AscendC::Muls(tB, tG, 14.0f, len);
+        AscendC::Adds(tC, tB, -6.0f, len);
+        AscendC::Mul(tD, tE, tC, len);
+        AscendC::Div(fxLocal, tD, tS, len);
+        AscendC::Mul(tF, tA, tA, len);
+
+        AscendC::Muls(tA, r0Local, this->sr8, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Div(tA, tB, tS, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Mul(tC, tB, tB, len);
+        AscendC::Mul(tA, tC, tC, len);
+        AscendC::Muls(tB, tA, 6.0f, len);
+        AscendC::Adds(tC, tB, 1.0f, len);
+        AscendC::Div(tG, tB, tC, len);
+
+        AscendC::Mul(tA, tF, tC, len);
+        AscendC::Div(tB, c8Local, tA, len);
+        AscendC::Muls(tD, tB, this->s8, len);
+        AscendC::Muls(e8Local, tD, -1.0f, len);
+
+        AscendC::Muls(tA, tG, 16.0f, len);
+        AscendC::Adds(tC, tA, -8.0f, len);
+        AscendC::Mul(tB, tD, tC, len);
+        AscendC::Div(tA, tB, tS, len);
+
+        AscendC::Add(tC, fxLocal, tA, len);
+        AscendC::Mul(fxLocal, tC, dxLocal, len);
+        AscendC::Mul(fyLocal, tC, dyLocal, len);
+        AscendC::Mul(fzLocal, tC, dzLocal, len);
+
+        outQueueE6.EnQue<float>(e6Local);
+        outQueueE8.EnQue<float>(e8Local);
+        outQueueFx.EnQue<float>(fxLocal);
+        outQueueFy.EnQue<float>(fyLocal);
+        outQueueFz.EnQue<float>(fzLocal);
+        inQueueDx.FreeTensor(dxLocal);
+        inQueueDy.FreeTensor(dyLocal);
+        inQueueDz.FreeTensor(dzLocal);
+        inQueueC6.FreeTensor(c6Local);
+        inQueueC8.FreeTensor(c8Local);
+        inQueueR0.FreeTensor(r0Local);
+    }
+
+    __aicore__ inline void CopyOut(int32_t progress)
+    {
+        AscendC::LocalTensor<float> e6Local = outQueueE6.DeQue<float>();
+        AscendC::LocalTensor<float> e8Local = outQueueE8.DeQue<float>();
+        AscendC::LocalTensor<float> fxLocal = outQueueFx.DeQue<float>();
+        AscendC::LocalTensor<float> fyLocal = outQueueFy.DeQue<float>();
+        AscendC::LocalTensor<float> fzLocal = outQueueFz.DeQue<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(e6Gm[off], e6Local, this->tileLength);
+        AscendC::DataCopy(e8Gm[off], e8Local, this->tileLength);
+        AscendC::DataCopy(fxGm[off], fxLocal, this->tileLength);
+        AscendC::DataCopy(fyGm[off], fyLocal, this->tileLength);
+        AscendC::DataCopy(fzGm[off], fzLocal, this->tileLength);
+        outQueueE6.FreeTensor(e6Local);
+        outQueueE8.FreeTensor(e8Local);
+        outQueueFx.FreeTensor(fxLocal);
+        outQueueFy.FreeTensor(fyLocal);
+        outQueueFz.FreeTensor(fzLocal);
+    }
+
+private:
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueDx, inQueueDy, inQueueDz;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueC6, inQueueC8, inQueueR0;
+    AscendC::TQue<AscendC::TPosition::VECOUT, BUFFER_NUM> outQueueE6, outQueueE8, outQueueFx, outQueueFy, outQueueFz;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bufA, bufB, bufC, bufD, bufE, bufF, bufG, bufS;
+    AscendC::GlobalTensor<float> dxGm, dyGm, dzGm, c6Gm, c8Gm, r0Gm;
+    AscendC::GlobalTensor<float> e6Gm, e8Gm, fxGm, fyGm, fzGm;
+    uint32_t blockLength, tileNum, tileLength;
+    float s6, s8, sr6, sr8;
+};
+
+class KernelD3CN {
+public:
+    __aicore__ inline KernelD3CN() {}
+    __aicore__ inline void Init(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                GM_ADDR rc, GM_ADDR mask,
+                                GM_ADDR fv, GM_ADDR dfc,
+                                uint32_t totalLength, uint32_t tileNum, float k1)
+    {
+        ASSERT(AscendC::GetBlockNum() != 0 && "block dim can not be zero!");
+        this->blockLength = totalLength / AscendC::GetBlockNum();
+        this->tileNum = tileNum;
+        ASSERT(tileNum != 0 && "tile num can not be zero!");
+        this->tileLength = this->blockLength / tileNum / BUFFER_NUM;
+        this->k1 = k1;
+
+        uint32_t offset = this->blockLength * AscendC::GetBlockIdx();
+        dxGm.SetGlobalBuffer((__gm__ float *)dx + offset, this->blockLength);
+        dyGm.SetGlobalBuffer((__gm__ float *)dy + offset, this->blockLength);
+        dzGm.SetGlobalBuffer((__gm__ float *)dz + offset, this->blockLength);
+        rcGm.SetGlobalBuffer((__gm__ float *)rc + offset, this->blockLength);
+        maskGm.SetGlobalBuffer((__gm__ float *)mask + offset, this->blockLength);
+        fvGm.SetGlobalBuffer((__gm__ float *)fv + offset, this->blockLength);
+        dfcGm.SetGlobalBuffer((__gm__ float *)dfc + offset, this->blockLength);
+
+        uint32_t tileBytes = this->tileLength * sizeof(float);
+        pipe.InitBuffer(inQueueDx, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDy, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDz, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueRc, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueMask, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFv, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueDfc, BUFFER_NUM, tileBytes);
+
+        pipe.InitBuffer(bufA, tileBytes);
+        pipe.InitBuffer(bufB, tileBytes);
+        pipe.InitBuffer(bufC, tileBytes);
+        pipe.InitBuffer(bufS, tileBytes);
+        pipe.InitBuffer(bufR, tileBytes);
+        pipe.InitBuffer(bufExp, tileBytes);
+        pipe.InitBuffer(bufDenom, tileBytes);
+    }
+
+    __aicore__ inline void Process()
+    {
+        int32_t loopCount = this->tileNum * BUFFER_NUM;
+        for (int32_t i = 0; i < loopCount; i++) {
+            CopyIn(i);
+            Compute();
+            CopyOut(i);
+        }
+    }
+
+private:
+    __aicore__ inline void CopyIn(int32_t progress)
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.AllocTensor<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.AllocTensor<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.AllocTensor<float>();
+        AscendC::LocalTensor<float> rcLocal = inQueueRc.AllocTensor<float>();
+        AscendC::LocalTensor<float> maskLocal = inQueueMask.AllocTensor<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(dxLocal, dxGm[off], this->tileLength);
+        AscendC::DataCopy(dyLocal, dyGm[off], this->tileLength);
+        AscendC::DataCopy(dzLocal, dzGm[off], this->tileLength);
+        AscendC::DataCopy(rcLocal, rcGm[off], this->tileLength);
+        AscendC::DataCopy(maskLocal, maskGm[off], this->tileLength);
+        inQueueDx.EnQue(dxLocal);
+        inQueueDy.EnQue(dyLocal);
+        inQueueDz.EnQue(dzLocal);
+        inQueueRc.EnQue(rcLocal);
+        inQueueMask.EnQue(maskLocal);
+    }
+
+    __aicore__ inline void Compute()
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.DeQue<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.DeQue<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.DeQue<float>();
+        AscendC::LocalTensor<float> rcLocal = inQueueRc.DeQue<float>();
+        AscendC::LocalTensor<float> maskLocal = inQueueMask.DeQue<float>();
+        AscendC::LocalTensor<float> fvLocal = outQueueFv.AllocTensor<float>();
+        AscendC::LocalTensor<float> dfcLocal = outQueueDfc.AllocTensor<float>();
+
+        AscendC::LocalTensor<float> tA = bufA.Get<float>();
+        AscendC::LocalTensor<float> tB = bufB.Get<float>();
+        AscendC::LocalTensor<float> tC = bufC.Get<float>();
+        AscendC::LocalTensor<float> tS = bufS.Get<float>();
+        AscendC::LocalTensor<float> tR = bufR.Get<float>();
+        AscendC::LocalTensor<float> tExp = bufExp.Get<float>();
+        AscendC::LocalTensor<float> tDenom = bufDenom.Get<float>();
+        uint32_t len = this->tileLength;
+
+        // 1. r^2 = dx^2 + dy^2 + dz^2, r = sqrt(r^2)
+        AscendC::Mul(tA, dxLocal, dxLocal, len);
+        AscendC::Mul(tB, dyLocal, dyLocal, len);
+        AscendC::Add(tC, tA, tB, len);
+        AscendC::Mul(tA, dzLocal, dzLocal, len);
+        AscendC::Add(tS, tC, tA, len);
+        AscendC::Sqrt(tR, tS, len);
+
+        // 2. fv = mask / (1 + exp(-k1 * (rc / r - 1)))
+        AscendC::Div(tA, rcLocal, tR, len);
+        AscendC::Adds(tB, tA, -1.0f, len);
+        AscendC::Muls(tC, tB, -this->k1, len);
+        AscendC::Exp(tExp, tC, len);
+        AscendC::Adds(tDenom, tExp, 1.0f, len);
+        AscendC::Div(fvLocal, maskLocal, tDenom, len);
+
+        // 3. dfc = k1 * rc * (exp(arg) * fv^2) / r^3（无 1 - fv 抵消，padding 自动归 0）
+        AscendC::Mul(tA, fvLocal, fvLocal, len);
+        AscendC::Mul(tB, tA, tExp, len);
+        AscendC::Mul(tC, tB, rcLocal, len);
+        AscendC::Muls(tA, tC, this->k1, len);
+        AscendC::Mul(tB, tS, tR, len);
+        AscendC::Div(dfcLocal, tA, tB, len);
+
+        outQueueFv.EnQue<float>(fvLocal);
+        outQueueDfc.EnQue<float>(dfcLocal);
+        inQueueDx.FreeTensor(dxLocal);
+        inQueueDy.FreeTensor(dyLocal);
+        inQueueDz.FreeTensor(dzLocal);
+        inQueueRc.FreeTensor(rcLocal);
+        inQueueMask.FreeTensor(maskLocal);
+    }
+
+    __aicore__ inline void CopyOut(int32_t progress)
+    {
+        AscendC::LocalTensor<float> fvLocal = outQueueFv.DeQue<float>();
+        AscendC::LocalTensor<float> dfcLocal = outQueueDfc.DeQue<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(fvGm[off], fvLocal, this->tileLength);
+        AscendC::DataCopy(dfcGm[off], dfcLocal, this->tileLength);
+        outQueueFv.FreeTensor(fvLocal);
+        outQueueDfc.FreeTensor(dfcLocal);
+    }
+
+private:
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueDx, inQueueDy, inQueueDz, inQueueRc, inQueueMask;
+    AscendC::TQue<AscendC::TPosition::VECOUT, BUFFER_NUM> outQueueFv, outQueueDfc;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bufA, bufB, bufC, bufS, bufR, bufExp, bufDenom;
+    AscendC::GlobalTensor<float> dxGm, dyGm, dzGm, rcGm, maskGm, fvGm, dfcGm;
+    uint32_t blockLength, tileNum, tileLength;
+    float k1;
+};
+
+__global__ __vector__ void d3_zero_3d_custom(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                             GM_ADDR c6, GM_ADDR c8, GM_ADDR r0,
+                                             GM_ADDR e6, GM_ADDR e8,
+                                             GM_ADDR fx, GM_ADDR fy, GM_ADDR fz,
+                                             GM_ADDR tiling)
+{
+    auto *t = (__gm__ D3TilingData *)tiling;
+    KernelD3Zero3D op;
+    op.Init(dx, dy, dz, c6, c8, r0, e6, e8, fx, fy, fz,
+            t->totalLength, t->tileNum, t->s6, t->s8, t->sr6, t->sr8);
+    op.Process();
+}
+
+__global__ __vector__ void d3_cn_custom(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                        GM_ADDR rc, GM_ADDR mask,
+                                        GM_ADDR fv, GM_ADDR dfc,
+                                        GM_ADDR tiling)
+{
+    auto *t = (__gm__ CNTilingData *)tiling;
+    KernelD3CN op;
+    op.Init(dx, dy, dz, rc, mask, fv, dfc, t->totalLength, t->tileNum, t->k1);
+    op.Process();
+}
+
+static std::vector<float> read_bin(const std::string &path, uint32_t n)
+{
+    std::vector<float> buf(n);
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs || !ifs.read(reinterpret_cast<char *>(buf.data()), n * sizeof(float))) {
+        std::cerr << "[Error] Failed to read " << path << std::endl;
+        std::exit(1);
+    }
+    return buf;
+}
+
+static void write_bin(const std::string &path, const float *data, uint32_t n)
+{
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs || !ofs.write(reinterpret_cast<const char *>(data), n * sizeof(float))) {
+        std::cerr << "[Error] Failed to write " << path << std::endl;
+        std::exit(1);
+    }
+}
+
+static int run_cn(const std::string &dir, uint32_t n, float k1)
+{
+    auto dx = read_bin(dir + "/dx.bin", n);
+    auto dy = read_bin(dir + "/dy.bin", n);
+    auto dz = read_bin(dir + "/dz.bin", n);
+    auto rc = read_bin(dir + "/rc.bin", n);
+    auto mask = read_bin(dir + "/mask.bin", n);
+
+    size_t bytes = n * sizeof(float);
+    CNTilingData tiling = {n, n / CHUNK_SIZE, k1};
+    int32_t deviceId = 0;
+    aclrtStream stream = nullptr;
+    uint8_t *fvHost = nullptr, *dfcHost = nullptr;
+    uint8_t *dxDev = nullptr, *dyDev = nullptr, *dzDev = nullptr, *rcDev = nullptr, *maskDev = nullptr;
+    uint8_t *fvDev = nullptr, *dfcDev = nullptr, *tilingDev = nullptr;
+
+    aclInit(nullptr);
+    aclrtSetDevice(deviceId);
+    aclrtCreateStream(&stream);
+    aclrtMallocHost((void **)&fvHost, bytes);
+    aclrtMallocHost((void **)&dfcHost, bytes);
+    aclrtMalloc((void **)&dxDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dyDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dzDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&rcDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&maskDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fvDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dfcDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&tilingDev, sizeof(CNTilingData), ACL_MEM_MALLOC_HUGE_FIRST);
+
+    aclrtMemcpy(dxDev, bytes, dx.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dyDev, bytes, dy.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dzDev, bytes, dz.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(rcDev, bytes, rc.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(maskDev, bytes, mask.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(tilingDev, sizeof(CNTilingData), &tiling, sizeof(CNTilingData), ACL_MEMCPY_HOST_TO_DEVICE);
+
+    d3_cn_custom<<<BLOCK_DIM, nullptr, stream>>>(
+        dxDev, dyDev, dzDev, rcDev, maskDev, fvDev, dfcDev, tilingDev);
+    aclrtSynchronizeStream(stream);
+
+    aclrtMemcpy(fvHost, bytes, fvDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(dfcHost, bytes, dfcDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    auto *fvPtr = reinterpret_cast<float *>(fvHost);
+    auto *dfcPtr = reinterpret_cast<float *>(dfcHost);
+    write_bin(dir + "/fv.bin", fvPtr, n);
+    write_bin(dir + "/dfc.bin", dfcPtr, n);
+
+    double sumFv = 0.0;
+    for (uint32_t i = 0; i < n; i++) sumFv += fvPtr[i];
+    std::cout << "[Ascend CN blockDim=" << BLOCK_DIM << " N=" << n << "] sum_fv=" << sumFv << std::endl;
+
+    aclrtFree(dxDev); aclrtFree(dyDev); aclrtFree(dzDev); aclrtFree(rcDev); aclrtFree(maskDev);
+    aclrtFree(fvDev); aclrtFree(dfcDev); aclrtFree(tilingDev);
+    aclrtFreeHost(fvHost); aclrtFreeHost(dfcHost);
+    aclrtDestroyStream(stream);
+    aclrtResetDevice(deviceId);
+    aclFinalize();
+    return 0;
+}
+
+static int run_disp(const std::string &dir, uint32_t n, float s6, float s8, float sr6, float sr8)
+{
+    auto dx = read_bin(dir + "/dx.bin", n);
+    auto dy = read_bin(dir + "/dy.bin", n);
+    auto dz = read_bin(dir + "/dz.bin", n);
+    auto c6 = read_bin(dir + "/c6.bin", n);
+    auto c8 = read_bin(dir + "/c8.bin", n);
+    auto r0 = read_bin(dir + "/r0.bin", n);
+
+    size_t bytes = n * sizeof(float);
+    D3TilingData tiling = {n, n / CHUNK_SIZE, s6, s8, sr6, sr8};
+    int32_t deviceId = 0;
+    aclrtStream stream = nullptr;
+
+    uint8_t *e6Host = nullptr, *e8Host = nullptr, *fxHost = nullptr, *fyHost = nullptr, *fzHost = nullptr;
+    uint8_t *dxDev = nullptr, *dyDev = nullptr, *dzDev = nullptr;
+    uint8_t *c6Dev = nullptr, *c8Dev = nullptr, *r0Dev = nullptr;
+    uint8_t *e6Dev = nullptr, *e8Dev = nullptr, *fxDev = nullptr, *fyDev = nullptr, *fzDev = nullptr;
+    uint8_t *tilingDev = nullptr;
+
+    aclInit(nullptr);
+    aclrtSetDevice(deviceId);
+    aclrtCreateStream(&stream);
+
+    aclrtMallocHost((void **)&e6Host, bytes);
+    aclrtMallocHost((void **)&e8Host, bytes);
+    aclrtMallocHost((void **)&fxHost, bytes);
+    aclrtMallocHost((void **)&fyHost, bytes);
+    aclrtMallocHost((void **)&fzHost, bytes);
+
+    aclrtMalloc((void **)&dxDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dyDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dzDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c6Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c8Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&r0Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&e6Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&e8Dev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fxDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fyDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fzDev, bytes, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&tilingDev, sizeof(D3TilingData), ACL_MEM_MALLOC_HUGE_FIRST);
+
+    aclrtMemcpy(dxDev, bytes, dx.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dyDev, bytes, dy.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dzDev, bytes, dz.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c6Dev, bytes, c6.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c8Dev, bytes, c8.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(r0Dev, bytes, r0.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(tilingDev, sizeof(D3TilingData), &tiling, sizeof(D3TilingData), ACL_MEMCPY_HOST_TO_DEVICE);
+
+    d3_zero_3d_custom<<<BLOCK_DIM, nullptr, stream>>>(
+        dxDev, dyDev, dzDev, c6Dev, c8Dev, r0Dev,
+        e6Dev, e8Dev, fxDev, fyDev, fzDev, tilingDev);
+    aclrtSynchronizeStream(stream);
+
+    aclrtMemcpy(e6Host, bytes, e6Dev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(e8Host, bytes, e8Dev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fxHost, bytes, fxDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fyHost, bytes, fyDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fzHost, bytes, fzDev, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+
+    auto *e6Ptr = reinterpret_cast<float *>(e6Host);
+    auto *e8Ptr = reinterpret_cast<float *>(e8Host);
+    auto *fxPtr = reinterpret_cast<float *>(fxHost);
+    auto *fyPtr = reinterpret_cast<float *>(fyHost);
+    auto *fzPtr = reinterpret_cast<float *>(fzHost);
+
+    write_bin(dir + "/e6.bin", e6Ptr, n);
+    write_bin(dir + "/e8.bin", e8Ptr, n);
+    write_bin(dir + "/fx.bin", fxPtr, n);
+    write_bin(dir + "/fy.bin", fyPtr, n);
+    write_bin(dir + "/fz.bin", fzPtr, n);
+
+    double sumE6 = 0.0, sumE8 = 0.0;
+    for (uint32_t i = 0; i < n; i++) { sumE6 += e6Ptr[i]; sumE8 += e8Ptr[i]; }
+    std::cout << "[Ascend blockDim=" << BLOCK_DIM << " N=" << n << "] "
+              << "E6(eV)=" << (sumE6 * HARTREE_TO_EV)
+              << "  E8(eV)=" << (sumE8 * HARTREE_TO_EV)
+              << "  Edisp(eV)=" << ((sumE6 + sumE8) * HARTREE_TO_EV) << std::endl;
+
+    aclrtFree(dxDev); aclrtFree(dyDev); aclrtFree(dzDev);
+    aclrtFree(c6Dev); aclrtFree(c8Dev); aclrtFree(r0Dev);
+    aclrtFree(e6Dev); aclrtFree(e8Dev); aclrtFree(fxDev); aclrtFree(fyDev); aclrtFree(fzDev);
+    aclrtFree(tilingDev);
+    aclrtFreeHost(e6Host); aclrtFreeHost(e8Host);
+    aclrtFreeHost(fxHost); aclrtFreeHost(fyHost); aclrtFreeHost(fzHost);
+    aclrtDestroyStream(stream);
+    aclrtResetDevice(deviceId);
+    aclFinalize();
+    return 0;
+}
+
+int32_t main(int argc, char *argv[])
+{
+    std::string dir = (argc > 1) ? argv[1] : "./d3_data";
+    std::string mode = (argc > 2) ? argv[2] : "disp";
+    uint32_t n = 0;
+    float p0 = 1.0f, p1 = 0.722f, p2 = 1.217f, p3 = 1.0f;
+    {
+        std::ifstream mf(dir + "/meta.txt");
+        if (!(mf >> n >> p0 >> p1 >> p2 >> p3)) {
+            std::cerr << "[Error] Failed to read " << dir << "/meta.txt" << std::endl;
+            return 1;
+        }
+    }
+    if (n == 0 || (n % CHUNK_SIZE) != 0) {
+        std::cerr << "[Error] N must be a positive multiple of " << CHUNK_SIZE << ", got " << n << std::endl;
+        return 1;
+    }
+    return (mode == "cn") ? run_cn(dir, n, p0) : run_disp(dir, n, p0, p1, p2, p3);
+}

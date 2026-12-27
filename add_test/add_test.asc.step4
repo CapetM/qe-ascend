@@ -1,0 +1,436 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <vector>
+#include "acl/acl.h"
+#include "kernel_operator.h"
+
+constexpr int32_t BUFFER_NUM = 2;
+
+// PBE + DFT-D3(zero-damping, IVDW=11) 标准参数
+constexpr float S6 = 1.0f;
+constexpr float S8 = 0.722f;
+constexpr float SR6 = 1.217f;
+constexpr float SR8 = 1.0f;
+
+struct D3TilingData {
+    uint32_t totalLength;
+    uint32_t tileNum;
+};
+
+struct D3Result3D {
+    std::vector<float> e;
+    std::vector<float> fx;
+    std::vector<float> fy;
+    std::vector<float> fz;
+};
+
+class KernelD3Zero3D {
+public:
+    __aicore__ inline KernelD3Zero3D() {}
+    __aicore__ inline void Init(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                GM_ADDR c6, GM_ADDR c8, GM_ADDR r0,
+                                GM_ADDR e, GM_ADDR fx, GM_ADDR fy, GM_ADDR fz,
+                                uint32_t totalLength, uint32_t tileNum)
+    {
+        ASSERT(AscendC::GetBlockNum() != 0 && "block dim can not be zero!");
+        this->blockLength = totalLength / AscendC::GetBlockNum();
+        this->tileNum = tileNum;
+
+        ASSERT(tileNum != 0 && "tile num can not be zero!");
+        this->tileLength = this->blockLength / tileNum / BUFFER_NUM;
+
+        uint32_t offset = this->blockLength * AscendC::GetBlockIdx();
+        dxGm.SetGlobalBuffer((__gm__ float *)dx + offset, this->blockLength);
+        dyGm.SetGlobalBuffer((__gm__ float *)dy + offset, this->blockLength);
+        dzGm.SetGlobalBuffer((__gm__ float *)dz + offset, this->blockLength);
+        c6Gm.SetGlobalBuffer((__gm__ float *)c6 + offset, this->blockLength);
+        c8Gm.SetGlobalBuffer((__gm__ float *)c8 + offset, this->blockLength);
+        r0Gm.SetGlobalBuffer((__gm__ float *)r0 + offset, this->blockLength);
+        eGm.SetGlobalBuffer((__gm__ float *)e + offset, this->blockLength);
+        fxGm.SetGlobalBuffer((__gm__ float *)fx + offset, this->blockLength);
+        fyGm.SetGlobalBuffer((__gm__ float *)fy + offset, this->blockLength);
+        fzGm.SetGlobalBuffer((__gm__ float *)fz + offset, this->blockLength);
+
+        uint32_t tileBytes = this->tileLength * sizeof(float);
+        pipe.InitBuffer(inQueueDx, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDy, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueDz, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueC6, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueC8, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueR0, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueE, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFx, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFy, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueFz, BUFFER_NUM, tileBytes);
+
+        // 8 块片上临时缓存（全部队列 + 缓存约 56 KB）
+        pipe.InitBuffer(bufA, tileBytes);
+        pipe.InitBuffer(bufB, tileBytes);
+        pipe.InitBuffer(bufC, tileBytes);
+        pipe.InitBuffer(bufD, tileBytes);
+        pipe.InitBuffer(bufE, tileBytes);
+        pipe.InitBuffer(bufF, tileBytes);
+        pipe.InitBuffer(bufG, tileBytes);
+        pipe.InitBuffer(bufS, tileBytes);
+    }
+
+    __aicore__ inline void Process()
+    {
+        int32_t loopCount = this->tileNum * BUFFER_NUM;
+        for (int32_t i = 0; i < loopCount; i++) {
+            CopyIn(i);
+            Compute();
+            CopyOut(i);
+        }
+    }
+
+private:
+    __aicore__ inline void CopyIn(int32_t progress)
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.AllocTensor<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.AllocTensor<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.AllocTensor<float>();
+        AscendC::LocalTensor<float> c6Local = inQueueC6.AllocTensor<float>();
+        AscendC::LocalTensor<float> c8Local = inQueueC8.AllocTensor<float>();
+        AscendC::LocalTensor<float> r0Local = inQueueR0.AllocTensor<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(dxLocal, dxGm[off], this->tileLength);
+        AscendC::DataCopy(dyLocal, dyGm[off], this->tileLength);
+        AscendC::DataCopy(dzLocal, dzGm[off], this->tileLength);
+        AscendC::DataCopy(c6Local, c6Gm[off], this->tileLength);
+        AscendC::DataCopy(c8Local, c8Gm[off], this->tileLength);
+        AscendC::DataCopy(r0Local, r0Gm[off], this->tileLength);
+        inQueueDx.EnQue(dxLocal);
+        inQueueDy.EnQue(dyLocal);
+        inQueueDz.EnQue(dzLocal);
+        inQueueC6.EnQue(c6Local);
+        inQueueC8.EnQue(c8Local);
+        inQueueR0.EnQue(r0Local);
+    }
+
+    __aicore__ inline void Compute()
+    {
+        AscendC::LocalTensor<float> dxLocal = inQueueDx.DeQue<float>();
+        AscendC::LocalTensor<float> dyLocal = inQueueDy.DeQue<float>();
+        AscendC::LocalTensor<float> dzLocal = inQueueDz.DeQue<float>();
+        AscendC::LocalTensor<float> c6Local = inQueueC6.DeQue<float>();
+        AscendC::LocalTensor<float> c8Local = inQueueC8.DeQue<float>();
+        AscendC::LocalTensor<float> r0Local = inQueueR0.DeQue<float>();
+        AscendC::LocalTensor<float> eLocal = outQueueE.AllocTensor<float>();
+        AscendC::LocalTensor<float> fxLocal = outQueueFx.AllocTensor<float>();
+        AscendC::LocalTensor<float> fyLocal = outQueueFy.AllocTensor<float>();
+        AscendC::LocalTensor<float> fzLocal = outQueueFz.AllocTensor<float>();
+
+        AscendC::LocalTensor<float> tA = bufA.Get<float>();
+        AscendC::LocalTensor<float> tB = bufB.Get<float>();
+        AscendC::LocalTensor<float> tC = bufC.Get<float>();
+        AscendC::LocalTensor<float> tD = bufD.Get<float>();
+        AscendC::LocalTensor<float> tE = bufE.Get<float>();
+        AscendC::LocalTensor<float> tF = bufF.Get<float>();
+        AscendC::LocalTensor<float> tG = bufG.Get<float>();
+        AscendC::LocalTensor<float> tS = bufS.Get<float>();
+        uint32_t len = this->tileLength;
+
+        // 0. s = r^2 = dx^2 + dy^2 + dz^2（全程不需要开方 sqrt）
+        AscendC::Mul(tA, dxLocal, dxLocal, len);
+        AscendC::Mul(tB, dyLocal, dyLocal, len);
+        AscendC::Add(tC, tA, tB, len);
+        AscendC::Mul(tA, dzLocal, dzLocal, len);
+        AscendC::Add(tS, tC, tA, len);           // tS = s = r^2
+
+        // 1. u6 = ((sr6 * R0)^2 / s)^7，以及 6*u6 / D6 暂存 tG
+        AscendC::Muls(tA, r0Local, SR6, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Div(tA, tB, tS, len);           // a6
+        AscendC::Mul(tB, tA, tA, len);           // a6^2
+        AscendC::Mul(tC, tB, tB, len);           // a6^4
+        AscendC::Mul(tD, tC, tB, len);           // a6^6
+        AscendC::Mul(tC, tD, tA, len);           // u6 = a6^7
+        AscendC::Muls(tB, tC, 6.0f, len);        // 6 * u6
+        AscendC::Adds(tC, tB, 1.0f, len);        // D6 = 1 + 6 * u6
+        AscendC::Div(tG, tB, tC, len);           // tG = 6*u6 / D6
+
+        // 2. e6 暂存 tE，g6 暂存 fxLocal，r^8 暂存 tF
+        AscendC::Mul(tA, tS, tS, len);           // s^2 = r^4
+        AscendC::Mul(tB, tA, tS, len);           // s^3 = r^6
+        AscendC::Mul(tD, tB, tC, len);           // r^6 * D6
+        AscendC::Div(tB, c6Local, tD, len);
+        AscendC::Muls(tE, tB, S6, len);          // tE = e6
+
+        AscendC::Muls(tB, tG, 14.0f, len);
+        AscendC::Adds(tC, tB, -6.0f, len);       // 14 * (6*u6/D6) - 6
+        AscendC::Mul(tD, tE, tC, len);
+        AscendC::Div(fxLocal, tD, tS, len);      // fxLocal 暂存 g6
+        AscendC::Mul(tF, tA, tA, len);           // tF = s^4 = r^8
+
+        // 3. u8 = ((sr8 * R0)^2 / s)^8，以及 6*u8 / D8 暂存 tG
+        AscendC::Muls(tA, r0Local, SR8, len);
+        AscendC::Mul(tB, tA, tA, len);
+        AscendC::Div(tA, tB, tS, len);           // a8
+        AscendC::Mul(tB, tA, tA, len);           // a8^2
+        AscendC::Mul(tC, tB, tB, len);           // a8^4
+        AscendC::Mul(tA, tC, tC, len);           // u8 = a8^8
+        AscendC::Muls(tB, tA, 6.0f, len);        // 6 * u8
+        AscendC::Adds(tC, tB, 1.0f, len);        // D8 = 1 + 6 * u8
+        AscendC::Div(tG, tB, tC, len);           // tG = 6*u8 / D8
+
+        // 4. e8 暂存 tD，g8 暂存 tA
+        AscendC::Mul(tA, tF, tC, len);           // r^8 * D8
+        AscendC::Div(tB, c8Local, tA, len);
+        AscendC::Muls(tD, tB, S8, len);          // tD = e8
+
+        AscendC::Muls(tA, tG, 16.0f, len);
+        AscendC::Adds(tC, tA, -8.0f, len);       // 16 * (6*u8/D8) - 8
+        AscendC::Mul(tB, tD, tC, len);
+        AscendC::Div(tA, tB, tS, len);           // tA = g8
+
+        // 5. 汇总 E = -(e6 + e8)，以及 F_vec = (g6 + g8) * (dx, dy, dz)
+        AscendC::Add(tB, tE, tD, len);
+        AscendC::Muls(eLocal, tB, -1.0f, len);
+        AscendC::Add(tC, fxLocal, tA, len);      // tC = g = g6 + g8
+        AscendC::Mul(fxLocal, tC, dxLocal, len);
+        AscendC::Mul(fyLocal, tC, dyLocal, len);
+        AscendC::Mul(fzLocal, tC, dzLocal, len);
+
+        outQueueE.EnQue<float>(eLocal);
+        outQueueFx.EnQue<float>(fxLocal);
+        outQueueFy.EnQue<float>(fyLocal);
+        outQueueFz.EnQue<float>(fzLocal);
+        inQueueDx.FreeTensor(dxLocal);
+        inQueueDy.FreeTensor(dyLocal);
+        inQueueDz.FreeTensor(dzLocal);
+        inQueueC6.FreeTensor(c6Local);
+        inQueueC8.FreeTensor(c8Local);
+        inQueueR0.FreeTensor(r0Local);
+    }
+
+    __aicore__ inline void CopyOut(int32_t progress)
+    {
+        AscendC::LocalTensor<float> eLocal = outQueueE.DeQue<float>();
+        AscendC::LocalTensor<float> fxLocal = outQueueFx.DeQue<float>();
+        AscendC::LocalTensor<float> fyLocal = outQueueFy.DeQue<float>();
+        AscendC::LocalTensor<float> fzLocal = outQueueFz.DeQue<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(eGm[off], eLocal, this->tileLength);
+        AscendC::DataCopy(fxGm[off], fxLocal, this->tileLength);
+        AscendC::DataCopy(fyGm[off], fyLocal, this->tileLength);
+        AscendC::DataCopy(fzGm[off], fzLocal, this->tileLength);
+        outQueueE.FreeTensor(eLocal);
+        outQueueFx.FreeTensor(fxLocal);
+        outQueueFy.FreeTensor(fyLocal);
+        outQueueFz.FreeTensor(fzLocal);
+    }
+
+private:
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueDx, inQueueDy, inQueueDz;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueC6, inQueueC8, inQueueR0;
+    AscendC::TQue<AscendC::TPosition::VECOUT, BUFFER_NUM> outQueueE, outQueueFx, outQueueFy, outQueueFz;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bufA, bufB, bufC, bufD, bufE, bufF, bufG, bufS;
+    AscendC::GlobalTensor<float> dxGm, dyGm, dzGm, c6Gm, c8Gm, r0Gm;
+    AscendC::GlobalTensor<float> eGm, fxGm, fyGm, fzGm;
+    uint32_t blockLength;
+    uint32_t tileNum;
+    uint32_t tileLength;
+};
+
+__global__ __vector__ void d3_zero_3d_custom(GM_ADDR dx, GM_ADDR dy, GM_ADDR dz,
+                                             GM_ADDR c6, GM_ADDR c8, GM_ADDR r0,
+                                             GM_ADDR e, GM_ADDR fx, GM_ADDR fy, GM_ADDR fz,
+                                             GM_ADDR tiling)
+{
+    auto *t = (__gm__ D3TilingData *)tiling;
+    KernelD3Zero3D op;
+    op.Init(dx, dy, dz, c6, c8, r0, e, fx, fy, fz, t->totalLength, t->tileNum);
+    op.Process();
+}
+
+D3Result3D run_d3_zero_3d(const std::vector<float> &dx, const std::vector<float> &dy,
+                          const std::vector<float> &dz, const std::vector<float> &c6,
+                          const std::vector<float> &c8, const std::vector<float> &r0)
+{
+    constexpr uint32_t blockDim = 1;
+    uint32_t totalLength = static_cast<uint32_t>(dx.size());
+    size_t totalByteSize = totalLength * sizeof(float);
+    int32_t deviceId = 0;
+    aclrtStream stream = nullptr;
+    D3TilingData tiling = {totalLength, 1};
+
+    uint8_t *eHost = nullptr, *fxHost = nullptr, *fyHost = nullptr, *fzHost = nullptr;
+    uint8_t *dxDev = nullptr, *dyDev = nullptr, *dzDev = nullptr;
+    uint8_t *c6Dev = nullptr, *c8Dev = nullptr, *r0Dev = nullptr;
+    uint8_t *eDev = nullptr, *fxDev = nullptr, *fyDev = nullptr, *fzDev = nullptr;
+    uint8_t *tilingDev = nullptr;
+
+    aclInit(nullptr);
+    aclrtSetDevice(deviceId);
+    aclrtCreateStream(&stream);
+
+    aclrtMallocHost((void **)&eHost, totalByteSize);
+    aclrtMallocHost((void **)&fxHost, totalByteSize);
+    aclrtMallocHost((void **)&fyHost, totalByteSize);
+    aclrtMallocHost((void **)&fzHost, totalByteSize);
+
+    aclrtMalloc((void **)&dxDev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dyDev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&dzDev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c6Dev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c8Dev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&r0Dev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&eDev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fxDev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fyDev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fzDev, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&tilingDev, sizeof(D3TilingData), ACL_MEM_MALLOC_HUGE_FIRST);
+
+    aclrtMemcpy(dxDev, totalByteSize, dx.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dyDev, totalByteSize, dy.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(dzDev, totalByteSize, dz.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c6Dev, totalByteSize, c6.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c8Dev, totalByteSize, c8.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(r0Dev, totalByteSize, r0.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(tilingDev, sizeof(D3TilingData), &tiling, sizeof(D3TilingData), ACL_MEMCPY_HOST_TO_DEVICE);
+
+    d3_zero_3d_custom<<<blockDim, nullptr, stream>>>(dxDev, dyDev, dzDev, c6Dev, c8Dev, r0Dev,
+                                                     eDev, fxDev, fyDev, fzDev, tilingDev);
+    aclrtSynchronizeStream(stream);
+
+    aclrtMemcpy(eHost, totalByteSize, eDev, totalByteSize, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fxHost, totalByteSize, fxDev, totalByteSize, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fyHost, totalByteSize, fyDev, totalByteSize, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fzHost, totalByteSize, fzDev, totalByteSize, ACL_MEMCPY_DEVICE_TO_HOST);
+
+    std::vector<float> e((float *)eHost, (float *)eHost + totalLength);
+    std::vector<float> fx((float *)fxHost, (float *)fxHost + totalLength);
+    std::vector<float> fy((float *)fyHost, (float *)fyHost + totalLength);
+    std::vector<float> fz((float *)fzHost, (float *)fzHost + totalLength);
+
+    aclrtFree(dxDev); aclrtFree(dyDev); aclrtFree(dzDev);
+    aclrtFree(c6Dev); aclrtFree(c8Dev); aclrtFree(r0Dev);
+    aclrtFree(eDev); aclrtFree(fxDev); aclrtFree(fyDev); aclrtFree(fzDev);
+    aclrtFree(tilingDev);
+    aclrtFreeHost(eHost); aclrtFreeHost(fxHost); aclrtFreeHost(fyHost); aclrtFreeHost(fzHost);
+
+    aclrtDestroyStream(stream);
+    aclrtResetDevice(deviceId);
+    aclFinalize();
+    return {e, fx, fy, fz};
+}
+
+// 纯加减乘除的 3D FP64 参考函数（避免链接 -lm）
+static double eval_d3_energy_3d(double dx, double dy, double dz,
+                                double c6i, double c8i, double r0i)
+{
+    double s = dx * dx + dy * dy + dz * dz;
+    double sr6r0 = 1.217 * r0i;
+    double sr8r0 = 1.0 * r0i;
+    double a6 = (sr6r0 * sr6r0) / s;
+    double a8 = (sr8r0 * sr8r0) / s;
+    double a6_2 = a6 * a6, a6_4 = a6_2 * a6_2, u6 = a6_4 * a6_2 * a6;
+    double a8_2 = a8 * a8, a8_4 = a8_2 * a8_2, u8 = a8_4 * a8_4;
+    double s2 = s * s, s3 = s2 * s, s4 = s2 * s2;
+    double e6 = 1.0 * c6i / (s3 * (1.0 + 6.0 * u6));
+    double e8 = 0.722 * c8i / (s4 * (1.0 + 6.0 * u8));
+    return -(e6 + e8);
+}
+
+int32_t main()
+{
+    constexpr uint32_t totalLength = 1024;
+    std::vector<float> dx(totalLength), dy(totalLength), dz(totalLength), rTarget(totalLength);
+    std::vector<float> c6(totalLength, 10.0f);
+    std::vector<float> c8(totalLength, 30.0f);
+    std::vector<float> r0(totalLength, 3.2f);
+    std::vector<double> gE(totalLength), gFx(totalLength), gFy(totalLength), gFz(totalLength);
+
+    double maxFdDiff = 0.0;
+    const double h = 1e-6;
+    for (uint32_t i = 0; i < totalLength; i++) {
+        // 用球面立体投影生成覆盖各象限的 3D 方向（无需 sin/cos/sqrt）
+        double u = -1.5 + 3.0 * static_cast<double>((i * 5) % 29) / 28.0;
+        double v = -1.5 + 3.0 * static_cast<double>((i * 11) % 31) / 30.0;
+        double denom = 1.0 + u * u + v * v;
+        double nx = 2.0 * u / denom;
+        double ny = 2.0 * v / denom;
+        double nz = (u * u + v * v - 1.0) / denom;
+        double rt = 1.5 + 6.5 * (static_cast<double>(i) / static_cast<double>(totalLength - 1));
+
+        rTarget[i] = static_cast<float>(rt);
+        dx[i] = static_cast<float>(rt * nx);
+        dy[i] = static_cast<float>(rt * ny);
+        dz[i] = static_cast<float>(rt * nz);
+
+        double dxi = dx[i], dyi = dy[i], dzi = dz[i];
+        double c6i = c6[i], c8i = c8[i], r0i = r0[i];
+        double s = dxi * dxi + dyi * dyi + dzi * dzi;
+        double sr6r0 = 1.217 * r0i, sr8r0 = 1.0 * r0i;
+        double a6 = (sr6r0 * sr6r0) / s, a8 = (sr8r0 * sr8r0) / s;
+        double a6_2 = a6 * a6, a6_4 = a6_2 * a6_2, u6 = a6_4 * a6_2 * a6;
+        double a8_2 = a8 * a8, a8_4 = a8_2 * a8_2, u8 = a8_4 * a8_4;
+        double s2 = s * s, s3 = s2 * s, s4 = s2 * s2;
+        double d6 = 1.0 + 6.0 * u6, d8 = 1.0 + 6.0 * u8;
+        double e6 = 1.0 * c6i / (s3 * d6);
+        double e8 = 0.722 * c8i / (s4 * d8);
+        double g = (e6 / s) * (14.0 * 6.0 * u6 / d6 - 6.0)
+                 + (e8 / s) * (16.0 * 6.0 * u8 / d8 - 8.0);
+
+        gE[i] = -(e6 + e8);
+        gFx[i] = g * dxi;
+        gFy[i] = g * dyi;
+        gFz[i] = g * dzi;
+
+        double fdFx = -(eval_d3_energy_3d(dxi + h, dyi, dzi, c6i, c8i, r0i)
+                      - eval_d3_energy_3d(dxi - h, dyi, dzi, c6i, c8i, r0i)) / (2.0 * h);
+        double fdFy = -(eval_d3_energy_3d(dxi, dyi + h, dzi, c6i, c8i, r0i)
+                      - eval_d3_energy_3d(dxi, dyi - h, dzi, c6i, c8i, r0i)) / (2.0 * h);
+        double fdFz = -(eval_d3_energy_3d(dxi, dyi, dzi + h, c6i, c8i, r0i)
+                      - eval_d3_energy_3d(dxi, dyi, dzi - h, c6i, c8i, r0i)) / (2.0 * h);
+        maxFdDiff = std::max(maxFdDiff, std::fabs(gFx[i] - fdFx));
+        maxFdDiff = std::max(maxFdDiff, std::fabs(gFy[i] - fdFy));
+        maxFdDiff = std::max(maxFdDiff, std::fabs(gFz[i] - fdFz));
+    }
+
+    D3Result3D out = run_d3_zero_3d(dx, dy, dz, c6, c8, r0);
+    const uint32_t sampleIdx[5] = {0, 256, 384, 512, 1023};
+    std::cout << "Sample check (r, E, F_out=(fx,fy,fz), F_max_comp_err):" << std::endl;
+    for (uint32_t idx : sampleIdx) {
+        double cErr = std::max({
+            std::fabs(static_cast<double>(out.fx[idx]) - gFx[idx]),
+            std::fabs(static_cast<double>(out.fy[idx]) - gFy[idx]),
+            std::fabs(static_cast<double>(out.fz[idx]) - gFz[idx])
+        });
+        std::cout << "  r=" << rTarget[idx] << "  E=" << out.e[idx]
+                  << "  F=(" << out.fx[idx] << ", " << out.fy[idx] << ", " << out.fz[idx] << ")"
+                  << "  err=" << cErr << std::endl;
+    }
+
+    double maxAbsE = 0.0, maxRelE = 0.0, maxAbsF = 0.0, maxRelF = 0.0;
+    bool passed = true;
+    for (uint32_t i = 0; i < totalLength; i++) {
+        double eErr = std::fabs(static_cast<double>(out.e[i]) - gE[i]);
+        maxAbsE = std::max(maxAbsE, eErr);
+        maxRelE = std::max(maxRelE, eErr / std::max(std::fabs(gE[i]), 1e-12));
+        if (eErr > 1e-7 + 1e-4 * std::fabs(gE[i])) passed = false;
+
+        double errs[3] = {
+            std::fabs(static_cast<double>(out.fx[i]) - gFx[i]),
+            std::fabs(static_cast<double>(out.fy[i]) - gFy[i]),
+            std::fabs(static_cast<double>(out.fz[i]) - gFz[i])
+        };
+        double refs[3] = {gFx[i], gFy[i], gFz[i]};
+        for (int c = 0; c < 3; c++) {
+            maxAbsF = std::max(maxAbsF, errs[c]);
+            maxRelF = std::max(maxRelF, errs[c] / std::max(std::fabs(refs[c]), 1e-6));
+            if (errs[c] > 1e-7 + 1e-4 * std::fabs(refs[c])) passed = false;
+        }
+    }
+
+    std::cout << "Host 3D analytical vs finite-diff max_diff=" << maxFdDiff << std::endl;
+    std::cout << "E: max_abs_err=" << maxAbsE << "  max_rel_err=" << maxRelE << std::endl;
+    std::cout << "F(3D): max_abs_err=" << maxAbsF << "  max_rel_err=" << maxRelF << std::endl;
+    std::cout << (passed ? "[Success] D3 zero-damping 3D energy+force check passed."
+                         : "[Failed] Accuracy check failed.") << std::endl;
+    return passed ? 0 : 1;
+}

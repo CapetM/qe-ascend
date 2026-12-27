@@ -1,0 +1,33 @@
+# Global Parameters
+SYSTEM   = Bi4Pb4Cl4O8-Bulk-Relax
+ISTART   = 0          # 从头开始计算
+ICHARG   = 2          # 叠加原子电荷密度初猜
+
+# Electronic Relaxation
+ENCUT    = 500.00     # 包含 O 元素，建议平面波截断能设为 500 eV
+EDIFF    = 1.0E-6     # 电子步收敛标准
+ALGO     = Normal
+PREC     = Accurate   # Accurate 保证应力张量计算精准，防止伪应力导致晶胞形变失真
+NELM     = 100        # 最大电子步数
+
+# Ionic Relaxation
+NSW      = 200        # 最大离子步数
+IBRION   = 2          # Conjugate Gradient (共轭梯度法)
+ISIF     = 3          # 3: 优化原子位置 + 晶胞形状 + 晶胞体积 (体材料全弛豫)
+EDIFFG   = -0.01      # 离子步收敛标准 (受力小于 0.01 eV/Å)
+
+# Magnetism & Density Functional
+ISPIN    = 1          # 若无磁性设为 1；若考虑磁性设为 2 并补充 MAGMOM
+ISMEAR   = 0          # 高斯展宽法 (半导体/绝缘体推荐)
+SIGMA    = 0.05       # 展宽宽度
+IVDW     = 11         # DFT-D3 范德华修正 (含层状/弱相互作用时推荐开启)
+
+# Performance & Real Space Projection
+LREAL    = .FALSE.    # 体材料小/中等晶胞建议设为 .FALSE.，保证力与应力的精度
+NPAR     = 4          # 根据并行核数调整 (通常设为 sqrt(核数) 或核数的因子)
+
+# Output Controls (节省磁盘空间)
+LVTOT    = .FALSE.
+LVHAR    = .FALSE.
+LCHARG   = .TRUE.
+LWAVE    = .TRUE.

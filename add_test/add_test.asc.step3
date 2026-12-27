@@ -1,0 +1,353 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <vector>
+#include "acl/acl.h"
+#include "kernel_operator.h"
+
+constexpr int32_t BUFFER_NUM = 2;
+
+// PBE + DFT-D3(zero-damping, IVDW=11) 标准参数
+constexpr float S6 = 1.0f;
+constexpr float S8 = 0.722f;
+constexpr float SR6 = 1.217f;
+constexpr float SR8 = 1.0f;
+
+struct D3TilingData {
+    uint32_t totalLength;
+    uint32_t tileNum;
+};
+
+struct D3Result {
+    std::vector<float> e;
+    std::vector<float> f;
+};
+
+class KernelD3ZeroForce {
+public:
+    __aicore__ inline KernelD3ZeroForce() {}
+    __aicore__ inline void Init(GM_ADDR r, GM_ADDR c6, GM_ADDR c8, GM_ADDR r0,
+                                GM_ADDR e, GM_ADDR f,
+                                uint32_t totalLength, uint32_t tileNum)
+    {
+        ASSERT(AscendC::GetBlockNum() != 0 && "block dim can not be zero!");
+        this->blockLength = totalLength / AscendC::GetBlockNum();
+        this->tileNum = tileNum;
+
+        ASSERT(tileNum != 0 && "tile num can not be zero!");
+        this->tileLength = this->blockLength / tileNum / BUFFER_NUM;
+
+        uint32_t offset = this->blockLength * AscendC::GetBlockIdx();
+        rGm.SetGlobalBuffer((__gm__ float *)r + offset, this->blockLength);
+        c6Gm.SetGlobalBuffer((__gm__ float *)c6 + offset, this->blockLength);
+        c8Gm.SetGlobalBuffer((__gm__ float *)c8 + offset, this->blockLength);
+        r0Gm.SetGlobalBuffer((__gm__ float *)r0 + offset, this->blockLength);
+        eGm.SetGlobalBuffer((__gm__ float *)e + offset, this->blockLength);
+        fGm.SetGlobalBuffer((__gm__ float *)f + offset, this->blockLength);
+
+        uint32_t tileBytes = this->tileLength * sizeof(float);
+        pipe.InitBuffer(inQueueR, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueC6, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueC8, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(inQueueR0, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueE, BUFFER_NUM, tileBytes);
+        pipe.InitBuffer(outQueueF, BUFFER_NUM, tileBytes);
+
+        // 7 块可复用的片上临时缓存（队列 + 缓存总计约 38 KB）
+        pipe.InitBuffer(bufA, tileBytes);
+        pipe.InitBuffer(bufB, tileBytes);
+        pipe.InitBuffer(bufC, tileBytes);
+        pipe.InitBuffer(bufD, tileBytes);
+        pipe.InitBuffer(bufE, tileBytes);
+        pipe.InitBuffer(bufF, tileBytes);
+        pipe.InitBuffer(bufG, tileBytes);
+    }
+
+    __aicore__ inline void Process()
+    {
+        int32_t loopCount = this->tileNum * BUFFER_NUM;
+        for (int32_t i = 0; i < loopCount; i++) {
+            CopyIn(i);
+            Compute();
+            CopyOut(i);
+        }
+    }
+
+private:
+    __aicore__ inline void CopyIn(int32_t progress)
+    {
+        AscendC::LocalTensor<float> rLocal = inQueueR.AllocTensor<float>();
+        AscendC::LocalTensor<float> c6Local = inQueueC6.AllocTensor<float>();
+        AscendC::LocalTensor<float> c8Local = inQueueC8.AllocTensor<float>();
+        AscendC::LocalTensor<float> r0Local = inQueueR0.AllocTensor<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(rLocal, rGm[off], this->tileLength);
+        AscendC::DataCopy(c6Local, c6Gm[off], this->tileLength);
+        AscendC::DataCopy(c8Local, c8Gm[off], this->tileLength);
+        AscendC::DataCopy(r0Local, r0Gm[off], this->tileLength);
+        inQueueR.EnQue(rLocal);
+        inQueueC6.EnQue(c6Local);
+        inQueueC8.EnQue(c8Local);
+        inQueueR0.EnQue(r0Local);
+    }
+
+    __aicore__ inline void Compute()
+    {
+        AscendC::LocalTensor<float> rLocal = inQueueR.DeQue<float>();
+        AscendC::LocalTensor<float> c6Local = inQueueC6.DeQue<float>();
+        AscendC::LocalTensor<float> c8Local = inQueueC8.DeQue<float>();
+        AscendC::LocalTensor<float> r0Local = inQueueR0.DeQue<float>();
+        AscendC::LocalTensor<float> eLocal = outQueueE.AllocTensor<float>();
+        AscendC::LocalTensor<float> fLocal = outQueueF.AllocTensor<float>();
+
+        AscendC::LocalTensor<float> tA = bufA.Get<float>();
+        AscendC::LocalTensor<float> tB = bufB.Get<float>();
+        AscendC::LocalTensor<float> tC = bufC.Get<float>();
+        AscendC::LocalTensor<float> tD = bufD.Get<float>();
+        AscendC::LocalTensor<float> tE = bufE.Get<float>();
+        AscendC::LocalTensor<float> tF = bufF.Get<float>();
+        AscendC::LocalTensor<float> tG = bufG.Get<float>();
+        uint32_t len = this->tileLength;
+
+        // 1. 计算 u6 = (sr6 * R0 / r)^14 及 6*u6 / D6 暂存 tG
+        AscendC::Muls(tA, r0Local, SR6, len);
+        AscendC::Div(tB, tA, rLocal, len);     // x
+        AscendC::Mul(tA, tB, tB, len);         // x^2
+        AscendC::Mul(tC, tA, tA, len);         // x^4
+        AscendC::Mul(tD, tC, tC, len);         // x^8
+        AscendC::Mul(tB, tD, tC, len);         // x^12
+        AscendC::Mul(tC, tB, tA, len);         // u6 = x^14
+        AscendC::Muls(tB, tC, 6.0f, len);      // 6 * u6
+        AscendC::Adds(tC, tB, 1.0f, len);      // D6 = 1 + 6 * u6
+        AscendC::Div(tG, tB, tC, len);         // tG = 6*u6 / D6
+
+        // 2. 计算 e6 暂存 tE，并算出 f6 暂存 fLocal
+        AscendC::Mul(tA, rLocal, rLocal, len); // r^2
+        AscendC::Mul(tB, tA, tA, len);         // tB = r^4（保留给步骤 3）
+        AscendC::Mul(tD, tB, tA, len);         // r^6
+        AscendC::Mul(tE, tD, tC, len);         // r^6 * D6
+        AscendC::Div(tF, c6Local, tE, len);
+        AscendC::Muls(tE, tF, S6, len);        // tE = e6
+
+        AscendC::Muls(tA, tG, 14.0f, len);
+        AscendC::Adds(tC, tA, -6.0f, len);     // 14 * (6*u6/D6) - 6
+        AscendC::Mul(tD, tE, tC, len);
+        AscendC::Div(fLocal, tD, rLocal, len); // fLocal = f6
+
+        // 3. 趁 tB 还是 r^4，算出 r^8 暂存 tF
+        AscendC::Mul(tF, tB, tB, len);         // tF = r^8
+
+        // 4. 计算 u8 = (sr8 * R0 / r)^16 及 6*u8 / D8 暂存 tG
+        AscendC::Muls(tA, r0Local, SR8, len);
+        AscendC::Div(tB, tA, rLocal, len);     // y
+        AscendC::Mul(tA, tB, tB, len);         // y^2
+        AscendC::Mul(tC, tA, tA, len);         // y^4
+        AscendC::Mul(tD, tC, tC, len);         // y^8
+        AscendC::Mul(tA, tD, tD, len);         // u8 = y^16
+        AscendC::Muls(tB, tA, 6.0f, len);      // 6 * u8
+        AscendC::Adds(tC, tB, 1.0f, len);      // D8 = 1 + 6 * u8
+        AscendC::Div(tG, tB, tC, len);         // tG = 6*u8 / D8
+
+        // 5. 计算 e8 暂存 tD，并算出 f8 暂存 tA
+        AscendC::Mul(tA, tF, tC, len);         // r^8 * D8
+        AscendC::Div(tB, c8Local, tA, len);
+        AscendC::Muls(tD, tB, S8, len);        // tD = e8
+
+        AscendC::Muls(tA, tG, 16.0f, len);
+        AscendC::Adds(tC, tA, -8.0f, len);     // 16 * (6*u8/D8) - 8
+        AscendC::Mul(tB, tD, tC, len);
+        AscendC::Div(tA, tB, rLocal, len);     // tA = f8
+
+        // 6. 汇总 E = -(e6 + e8) 与 F = f6 + f8
+        AscendC::Add(tB, tE, tD, len);
+        AscendC::Muls(eLocal, tB, -1.0f, len);
+        AscendC::Add(tC, fLocal, tA, len);
+        AscendC::Adds(fLocal, tC, 0.0f, len);
+
+        outQueueE.EnQue<float>(eLocal);
+        outQueueF.EnQue<float>(fLocal);
+        inQueueR.FreeTensor(rLocal);
+        inQueueC6.FreeTensor(c6Local);
+        inQueueC8.FreeTensor(c8Local);
+        inQueueR0.FreeTensor(r0Local);
+    }
+
+    __aicore__ inline void CopyOut(int32_t progress)
+    {
+        AscendC::LocalTensor<float> eLocal = outQueueE.DeQue<float>();
+        AscendC::LocalTensor<float> fLocal = outQueueF.DeQue<float>();
+        uint32_t off = progress * this->tileLength;
+        AscendC::DataCopy(eGm[off], eLocal, this->tileLength);
+        AscendC::DataCopy(fGm[off], fLocal, this->tileLength);
+        outQueueE.FreeTensor(eLocal);
+        outQueueF.FreeTensor(fLocal);
+    }
+
+private:
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, BUFFER_NUM> inQueueR, inQueueC6, inQueueC8, inQueueR0;
+    AscendC::TQue<AscendC::TPosition::VECOUT, BUFFER_NUM> outQueueE, outQueueF;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> bufA, bufB, bufC, bufD, bufE, bufF, bufG;
+    AscendC::GlobalTensor<float> rGm, c6Gm, c8Gm, r0Gm, eGm, fGm;
+    uint32_t blockLength;
+    uint32_t tileNum;
+    uint32_t tileLength;
+};
+
+__global__ __vector__ void d3_zero_force_custom(GM_ADDR r, GM_ADDR c6, GM_ADDR c8, GM_ADDR r0,
+                                                GM_ADDR e, GM_ADDR f, GM_ADDR tiling)
+{
+    auto *t = (__gm__ D3TilingData *)tiling;
+    KernelD3ZeroForce op;
+    op.Init(r, c6, c8, r0, e, f, t->totalLength, t->tileNum);
+    op.Process();
+}
+
+D3Result run_d3_zero_force(const std::vector<float> &r, const std::vector<float> &c6,
+                           const std::vector<float> &c8, const std::vector<float> &r0)
+{
+    constexpr uint32_t blockDim = 1;
+    uint32_t totalLength = static_cast<uint32_t>(r.size());
+    size_t totalByteSize = totalLength * sizeof(float);
+    int32_t deviceId = 0;
+    aclrtStream stream = nullptr;
+    D3TilingData tiling = {totalLength, 1};
+
+    uint8_t *eHost = nullptr, *fHost = nullptr;
+    uint8_t *rDevice = nullptr, *c6Device = nullptr, *c8Device = nullptr, *r0Device = nullptr;
+    uint8_t *eDevice = nullptr, *fDevice = nullptr, *tilingDevice = nullptr;
+
+    aclInit(nullptr);
+    aclrtSetDevice(deviceId);
+    aclrtCreateStream(&stream);
+
+    aclrtMallocHost((void **)&eHost, totalByteSize);
+    aclrtMallocHost((void **)&fHost, totalByteSize);
+    aclrtMalloc((void **)&rDevice, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c6Device, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&c8Device, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&r0Device, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&eDevice, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&fDevice, totalByteSize, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc((void **)&tilingDevice, sizeof(D3TilingData), ACL_MEM_MALLOC_HUGE_FIRST);
+
+    aclrtMemcpy(rDevice, totalByteSize, r.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c6Device, totalByteSize, c6.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(c8Device, totalByteSize, c8.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(r0Device, totalByteSize, r0.data(), totalByteSize, ACL_MEMCPY_HOST_TO_DEVICE);
+    aclrtMemcpy(tilingDevice, sizeof(D3TilingData), &tiling, sizeof(D3TilingData), ACL_MEMCPY_HOST_TO_DEVICE);
+
+    d3_zero_force_custom<<<blockDim, nullptr, stream>>>(rDevice, c6Device, c8Device, r0Device,
+                                                        eDevice, fDevice, tilingDevice);
+    aclrtSynchronizeStream(stream);
+
+    aclrtMemcpy(eHost, totalByteSize, eDevice, totalByteSize, ACL_MEMCPY_DEVICE_TO_HOST);
+    aclrtMemcpy(fHost, totalByteSize, fDevice, totalByteSize, ACL_MEMCPY_DEVICE_TO_HOST);
+    std::vector<float> e((float *)eHost, (float *)eHost + totalLength);
+    std::vector<float> f((float *)fHost, (float *)fHost + totalLength);
+
+    aclrtFree(rDevice);
+    aclrtFree(c6Device);
+    aclrtFree(c8Device);
+    aclrtFree(r0Device);
+    aclrtFree(eDevice);
+    aclrtFree(fDevice);
+    aclrtFree(tilingDevice);
+    aclrtFreeHost(eHost);
+    aclrtFreeHost(fHost);
+
+    aclrtDestroyStream(stream);
+    aclrtResetDevice(deviceId);
+    aclFinalize();
+    return {e, f};
+}
+
+// 仅使用加减乘除的 FP64 参考函数（避免链接 -lm）
+static double eval_d3_energy(double ri, double c6i, double c8i, double r0i)
+{
+    double x = 1.217 * r0i / ri, x2 = x * x, x4 = x2 * x2, x8 = x4 * x4;
+    double y = 1.0 * r0i / ri, y2 = y * y, y4 = y2 * y2, y8 = y4 * y4;
+    double r2 = ri * ri, r4 = r2 * r2;
+    double d6 = 1.0 + 6.0 * (x8 * x4 * x2);
+    double d8 = 1.0 + 6.0 * (y8 * y8);
+    double e6 = 1.0 * c6i / (r4 * r2 * d6);
+    double e8 = 0.722 * c8i / (r4 * r4 * d8);
+    return -(e6 + e8);
+}
+
+int32_t main()
+{
+    constexpr uint32_t totalLength = 1024;
+    std::vector<float> r(totalLength);
+    std::vector<float> c6(totalLength, 10.0f);
+    std::vector<float> c8(totalLength, 30.0f);
+    std::vector<float> r0(totalLength, 3.2f);
+    std::vector<double> goldenE(totalLength), goldenF(totalLength);
+
+    double maxFdDiff = 0.0;
+    const double h = 1e-6;
+    for (uint32_t i = 0; i < totalLength; i++) {
+        r[i] = 1.5f + 6.5f * (static_cast<float>(i) / static_cast<float>(totalLength - 1));
+        double ri = static_cast<double>(r[i]);
+        double c6i = static_cast<double>(c6[i]);
+        double c8i = static_cast<double>(c8[i]);
+        double r0i = static_cast<double>(r0[i]);
+
+        double x = 1.217 * r0i / ri, x2 = x * x, x4 = x2 * x2, x8 = x4 * x4;
+        double y = 1.0 * r0i / ri, y2 = y * y, y4 = y2 * y2, y8 = y4 * y4;
+        double r2 = ri * ri, r4 = r2 * r2;
+        double u6 = x8 * x4 * x2;
+        double u8 = y8 * y8;
+        double d6 = 1.0 + 6.0 * u6;
+        double d8 = 1.0 + 6.0 * u8;
+        double e6 = 1.0 * c6i / (r4 * r2 * d6);
+        double e8 = 0.722 * c8i / (r4 * r4 * d8);
+        goldenE[i] = -(e6 + e8);
+        goldenF[i] = (e6 / ri) * (14.0 * 6.0 * u6 / d6 - 6.0)
+                   + (e8 / ri) * (16.0 * 6.0 * u8 / d8 - 8.0);
+
+        double fdF = -(eval_d3_energy(ri + h, c6i, c8i, r0i)
+                     - eval_d3_energy(ri - h, c6i, c8i, r0i)) / (2.0 * h);
+        maxFdDiff = std::max(maxFdDiff, std::fabs(goldenF[i] - fdF));
+    }
+
+    D3Result out = run_d3_zero_force(r, c6, c8, r0);
+    if (out.e.size() != totalLength || out.f.size() != totalLength) {
+        std::cout << "[Failed] Size mismatch." << std::endl;
+        return 1;
+    }
+
+    const uint32_t sampleIdx[5] = {0, 256, 384, 512, 1023};
+    std::cout << "Sample check (r, E_out, F_out, F_gold, F_err):" << std::endl;
+    for (uint32_t idx : sampleIdx) {
+        double fErr = std::fabs(static_cast<double>(out.f[idx]) - goldenF[idx]);
+        std::cout << "  r=" << r[idx] << "  E=" << out.e[idx]
+                  << "  F_out=" << out.f[idx] << "  F_gold=" << goldenF[idx]
+                  << "  F_err=" << fErr << std::endl;
+    }
+
+    double maxAbsE = 0.0, maxRelE = 0.0;
+    double maxAbsF = 0.0, maxRelF = 0.0;
+    bool passed = true;
+    for (uint32_t i = 0; i < totalLength; i++) {
+        double eErr = std::fabs(static_cast<double>(out.e[i]) - goldenE[i]);
+        double fErr = std::fabs(static_cast<double>(out.f[i]) - goldenF[i]);
+        maxAbsE = std::max(maxAbsE, eErr);
+        maxRelE = std::max(maxRelE, eErr / std::max(std::fabs(goldenE[i]), 1e-12));
+        maxAbsF = std::max(maxAbsF, fErr);
+        // 分母设 1e-6 下限，避免力在平衡距离附近过零时相对误差失真
+        maxRelF = std::max(maxRelF, fErr / std::max(std::fabs(goldenF[i]), 1e-6));
+        if (eErr > 1e-7 + 1e-4 * std::fabs(goldenE[i]) ||
+            fErr > 1e-7 + 1e-4 * std::fabs(goldenF[i])) {
+            passed = false;
+        }
+    }
+
+    std::cout << "Host analytical vs finite-diff max_diff=" << maxFdDiff << std::endl;
+    std::cout << "E: max_abs_err=" << maxAbsE << "  max_rel_err=" << maxRelE << std::endl;
+    std::cout << "F: max_abs_err=" << maxAbsF << "  max_rel_err=" << maxRelF << std::endl;
+    std::cout << (passed ? "[Success] D3 zero-damping energy+force check passed."
+                         : "[Failed] Accuracy check failed.") << std::endl;
+    return passed ? 0 : 1;
+}
