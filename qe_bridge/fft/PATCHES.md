@@ -83,3 +83,15 @@ make pw -j32
 
 * CPU 基线使用 `pw_cpu.x`（未打补丁的独立构建，或任意未打补丁的 `pw.x`），见 `run_cpu_baseline.sh`；脚本会用 `nm -D` / `strings` / `ldd` 检查不含 `qecann` 符号，命中即拒绝运行。
 * 已打过补丁的 `pw.x` **不能**拿来当 CPU 基线：它仍会打印 CPU 侧计时，但 `vloc_psi`/`sum_band` 已不再调用 FFTW。
+
+## 6. 预生成的 unified diff（`qe_bridge/patches/`）
+
+上面 4 个 Python 脚本的等价 `git apply` 补丁已离线生成并校验（基于 QE 7.3.1 官方源码 sha256 锚定）：
+
+| 补丁 | 对应脚本 | 目标 |
+| --- | --- | --- |
+| `0001-dft-d3-offload-core.patch` | `../patch_qe_d3.py` | `dft-d3/core.f90` |
+| `0002-pw-vloc-psi-5d-aclnnmm.patch` | `patch_qe_vloc_sparse.py` | `PW/src/vloc_psi.f90` |
+| `0003-pw-sum-band-5d-aclnnmm.patch` | `patch_qe_sumband.py` | `PW/src/sum_band.f90` |
+
+用法与重生成见 `../patches/README.md`（`make_patches.py` 可复现生成并跑 `git apply --check`）。`make.inc` 的 `LD_LIBS` 追加不在这三个 diff 里，仍由脚本处理（或按 `../patches/README.md` 手工追加）。

@@ -35,8 +35,9 @@ LOG="$OUTDIR/cpu_${STEM}.log"
 # ---- resolve pw.x (unpatched) ----
 if [ -z "${PW_X:-}" ]; then
   for cand in \
-    "$INPUT_DIR/pw_cpu.x" "$INPUT_DIR/../bin/pw_cpu.x" "$SCRIPT_DIR/../../q-e-cpu/bin/pw.x" \
-    "$SCRIPT_DIR/../../q-e/bin/pw_cpu.x" "$(command -v pw_cpu.x 2>/dev/null || true)"; do
+    "$INPUT_DIR/pw_cpu.x" "$INPUT_DIR/../bin/pw_cpu.x" "$SCRIPT_DIR/pw_cpu.x" \
+    "$SCRIPT_DIR/../pw_cpu.x" "$SCRIPT_DIR/../../pw_cpu.x" \
+    "$SCRIPT_DIR/../../q-e-cpu/bin/pw.x" "$(command -v pw_cpu.x 2>/dev/null || true)"; do
     [ -n "$cand" ] && [ -x "$cand" ] && { PW_X="$cand"; break; }
   done
 fi

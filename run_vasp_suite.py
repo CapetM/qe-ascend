@@ -5,8 +5,12 @@ Usage (inside CANNLab /mnt/workspace/add_test):
     # Immediately test the 2 datasets covered by the existing 4-element d3_params.txt:
     python3 run_vasp_suite.py --datasets ./datasets --params d3_params.txt --only 01,03
 
-    # Once d3_params_all13.txt is ready, run all 8 datasets:
-    python3 run_vasp_suite.py --datasets ./datasets --params d3_params_all13.txt --block-dim 40 --tile-len 1024
+    # Once d3_params_all13.txt is ready, run all 8 datasets (gated at |dEdisp| <= 5e-6 eV):
+    python3 run_vasp_suite.py --datasets ./datasets --params d3_params_all13.txt \
+        --block-dim 40 --tile-len 1024 --tol 5e-6
+
+Exit code: 0 only if every executed case has status OK (|Edisp_NPU - Edisp_VASP| <= tol
+and cn/disp pad_max == 0.00e+00); otherwise 1 (so it can be used as a CI/regression gate).
 """
 
 import argparse
@@ -18,6 +22,12 @@ import sys
 from pathlib import Path
 
 BASE_ELEMS = {"O", "Cl", "Pb", "Bi"}
+
+FIELDNAMES = [
+    "case", "struct", "nions", "dim", "cn_pairs", "disp_pairs",
+    "edisp_npu", "edisp_vasp", "diff_eV", "host_disp_pack_ms",
+    "cn_event_ms", "disp_event_ms", "disp_rate_Mpairs_s", "total_excl_ms", "status",
+]
 
 PATTERNS = {
     "cn_pairs": re.compile(r"CN pairs:\s*real=(\d+)\s+pad=(\d+)\s+tiles=(\d+)\s+active_blk=(\d+)\s+pad_max=([0-9.eE+-]+)"),
@@ -88,7 +98,12 @@ def main() -> int:
     ap.add_argument("--only", default="", help="Comma-separated prefixes to run, e.g. 01,03")
     ap.add_argument("--structures", default="POSCAR,CONTCAR", help="Comma-separated structures per case")
     ap.add_argument("--out-dir", default="./suite_out", help="Output directory for force files and summary")
+    ap.add_argument("--tol", type=float, default=5e-6,
+                    help="max |Edisp_NPU - Edisp_VASP| in eV for status OK (default 5e-6; "
+                         "the old loose gate was 1e-4)")
     args = ap.parse_args()
+    if args.tol <= 0:
+        ap.error("--tol must be > 0")
 
     datasets_dir = Path(args.datasets)
     manifest_path = datasets_dir / "manifest.csv"
@@ -152,7 +167,9 @@ def main() -> int:
             edisp = parsed.get("edisp")
             diff_e = (edisp - ref_val) if (edisp is not None and ref_val is not None) else None
             ok_pad = (parsed.get("cn_pad_max") == "0.00e+00" and parsed.get("disp_pad_max") == "0.00e+00")
-            status = "OK" if (diff_e is not None and abs(diff_e) < 1e-4 and ok_pad) else "CHECK"
+            # allow fp rounding at the boundary (e.g. 5.0000000000001e-6 vs 5e-6)
+            pass_tol = diff_e is not None and abs(diff_e) <= args.tol + 1e-12
+            status = "OK" if (pass_tol and ok_pad) else "CHECK"
 
             rec = {
                 "case": sdir,
@@ -185,14 +202,14 @@ def main() -> int:
 
     csv_out = out_dir / "suite_results.csv"
     md_out = out_dir / "suite_results.md"
-    fieldnames = list(results[0].keys())
+    fieldnames = FIELDNAMES
     with csv_out.open("w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w = csv.DictWriter(f, fieldnames=fieldnames, restval="")
         w.writeheader()
         w.writerows(results)
 
     lines = [
-        f"# Ascend NPU DFT-D3 Regression Results (`b{args.block_dim}t{args.tile_len}`)",
+        f"# Ascend NPU DFT-D3 Regression Results (`b{args.block_dim}t{args.tile_len}`, tol={args.tol:g} eV)",
         "",
         "| Case | Struct | NIONS | Disp Pairs | Edisp (NPU) | Edisp (OUTCAR) | Diff (eV) | Host Pack (ms) | Disp event (ms) | Disp Mpairs/s | Total (ms) | Status |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
@@ -205,8 +222,16 @@ def main() -> int:
             f"{rec.get('disp_rate_Mpairs_s','')} | {rec.get('total_excl_ms','')} | {rec['status']} |"
         )
     md_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    n_total = len(results)
+    n_ok = sum(1 for r in results if r.get("status") == "OK")
+    n_bad = [r for r in results if r.get("status") != "OK"]
     print(f"\nSaved: {csv_out} and {md_out}")
-    return 0
+    print(f"PASS {n_ok}/{n_total} cases (tol={args.tol:g} eV, pad_max==0.00e+00 required)")
+    for r in n_bad:
+        extra = f" diff={r.get('diff_eV','')} eV" if r.get("diff_eV") else ""
+        print(f"  [NON-OK] {r.get('case')}/{r.get('struct')}: {r.get('status')}{extra}")
+    return 0 if n_ok == n_total else 1
 
 
 if __name__ == "__main__":
