@@ -12,13 +12,13 @@
 
 * **精度与收敛门禁（全量通过）**
   * 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，240 个力分量）逐原子力最大偏差 **`max_{i,α} |F_NPU - F_CPU| = 4.20e-07 Ry/bohr`**（低于 `pw.x` 6 位小数打印分辨率 `5e-7`）；应力 `|Δσ| < 1e-8 Ry/bohr³`，压强 `|ΔP| < 0.01 kbar`。
-  * `4 / 16 / 32 / 64 / 128` 原子总能量差稳定收敛在 **`-2.06 ~ -6.0 µeV/atom`**（128 原子五算子全开 **`-2.06 µeV/atom`**），`fftw` 调用归零；同输入连续 3 次运行总能量逐位一致。
+  * `4 / 16 / 32 / 64 / 128` 原子总能量差稳定收敛在 **`-2.28 ~ -6.0 µeV/atom`**（128 原子五算子全开 + 设备端 `|ψ|²` 规约 + `aclnnIndexSelect` 紧凑 gather **`-2.28 µeV/atom`**），`fftw` 调用归零；同输入连续运行总能量逐位一致。
 * **真实 40 核纯 MPI CPU 天花板 vs 910C（16 → 32 → 64 → 128 原子演进）**
   * 在 `40` 单线程物理核上，纯 MPI（`OMP=1`）远快于混合 OpenMP（16 原子 `4×10 = 173.02s` → `4×4 = 14.97s` → **`32×1 = 2.69s`**）。
   * **16 原子（`bench_c_s16_fs.in`）**：`4×4` 910C（`4.79s` 含 `~1.5s` 冷启动）慢于 `32×1` CPU（`2.69s`），同 rank（`4×1 = 11.08s`）下 **`2.31×`**。
   * **32 原子（`bench_c_super32.in`）**：`4×4` 910C（`OPENBLAS=8`，`8.40s` 含冷启动）正式反超 `32×1` CPU（`9.34s`，**`1.11×` `PWSCF`**），`electrons` **`1.43×`（`5.63s vs 8.06s`）**。
   * **64 原子（`bench_c_super64.in`，五算子全卸载 + `QECANN_MAX_BATCH=160`）**：对比 `32×1` 最优 CPU，**`c_bands` `2.02×`（`8.94s vs 18.03s`）**、**`electrons` `1.49×`（`14.54s vs 21.66s`）**、**`PWSCF` 含冷启动 `1.26×`（`19.66s vs 24.85s`）**。
-  * **128 原子（`bench_c_super128.in`，`512 e⁻`, `nbnd=320`, `grid=96×96×120`）**：对比 `32×1` 最优 CPU，**`PWSCF` 含冷启动 `2.72×`（`63.17s vs 171.56s`）**、**`electrons` `3.32×`（单步归一化 `3.02×`）**、**`c_bands` `4.22×`（单步 `3.84×`）**、**`vloc_psi` `3.23×`**、**`add_vuspsi` `6.13×`**、**`calbec` `8.66×`**（`vkb` 缓存命中 **`97.6%`**）、**`sum_band` `1.91×`**。
+  * **128 原子（`bench_c_super128.in`，`512 e⁻`, `nbnd=320`, `grid=96×96×120`，同为 11 步 SCF）**：对比 `32×1` 最优 CPU，**`PWSCF` 含冷启动 `2.74×`（`62.66s vs 171.56s`）**、**`electrons` `3.35×`（`45.90s vs 153.84s`）**、**`c_bands` `4.11×`（`33.26s vs 136.55s`）**、**`vloc_psi` `3.79×`**、**`sum_band` `2.76×`**、**`calbec` `6.59×`**（全量 128-bit 哈希，命中 **`97.7%`**）、**`add_vuspsi` `4.36×`**。
 
 ---
 
@@ -64,18 +64,21 @@
   * `bench_ct_120.cpp`（`M=583200, N=120`）：单 Die 稠密 `dense 120` 仅 **`1.355 ms`**（有效 **`49.6 TFLOPS` FP32**），而纯 ACL 拼接版 2D Cooley-Tukey（`12×10 / 15×8 / 20×6`）因 4 次 `aclnnPermute` HBM 往返退化至 `32.4–36.1 ms`（慢 `24×`），故 `N ≤ 120` 坚持稠密 `aclnnMm`。
   * `QECANN_CHUNKS=2 / 4` 多流切分在双 Die 2 ranks/die 下反而略慢于 `chunks=1`（`21.0 / 18.8 vs 18.1 ms`），因进程级并行已自动重叠 PCIe 与计算。
 
-### 1.4 128 原子石墨超胞 `bench_c_super128.in`（`4×4×2`，`512 e⁻`, `nbnd=320`, `grid=(96,96,120)`，五算子全卸载）
+### 1.4 128 原子石墨超胞 `bench_c_super128.in`（`4×4×2`，`512 e⁻`, `nbnd=320`, `grid=(96,96,120)`，同为 11 步 SCF）
 
 | 指标 | **CPU `32×1` *(40 核最优)*** | **910C 五算子 (`4×4`, `OB=8`)** | **对 `32×1` 加速比** |
 | --- | ---: | ---: | :--- |
-| `! total energy` | `-1468.58778355 Ry` *(11 步)* | **`-1468.58780293 Ry`** *(10 步)* | 差 `-1.94e-5 Ry`（**`-2.06 µeV/atom`**） |
-| **`PWSCF`** WALL *(含冷启动)* | `171.56s` (`2m51.56s`) | **`63.17s`** (`1m 3.17s`) | **`2.72×`**（`init_run` `16.36s vs 17.08s`） |
-| **`electrons`** WALL | `153.84s` (`13.99s/步`) | **`46.29s`** (`4.63s/步`) | **`3.32×`**（单步归一化 **`3.02×`**） |
-| **`c_bands`** WALL | `136.55s` (`12.41s/步`) | **`32.34s`** (`3.23s/步`) | **`4.22×`**（单步归一化 **`3.84×`**，`ceg_ms` 降至 `32–35 ms`） |
-| **`vloc_psi`** WALL | `48.45s` *(67 calls)* | **`15.01s`** *(66 calls)* | **`3.23×`**（单次 **`3.18×`**） |
-| **`calbec`** WALL | `12.65s` *(67 calls)* | **`1.46s`** *(66 calls)* | **`8.66×`**（`vkb` 缓存命中 **`97.6%`**） |
-| **`add_vuspsi`** WALL | `12.39s` *(67 calls)* | **`2.02s`** *(66 calls)* | **`6.13×`**（`vkb` 缓存命中 **`97.6%`**） |
-| **`cdiaghg` / `sum_band`** WALL | `15.10s / 12.77s` | **`6.83s / 6.70s`** | **`2.21×` / `1.91×`**（`sum_band` 零中转+跳过空带） |
+| `! total energy` | `-1468.58778355 Ry` *(11 步)* | **`-1468.58780498 Ry`** *(11 步)* | 差 `-2.14e-5 Ry`（**`-2.28 µeV/atom`**，迭代步数一致） |
+| **`PWSCF`** WALL *(含冷启动)* | `171.56s` (`2m51.56s`) | **`62.66s`** (`1m 2.66s`) | **`2.74×`**（`init_run` `16.40s vs 17.08s`） |
+| **`electrons`** WALL | `153.84s` (`13.99s/步`) | **`45.90s`** (`4.17s/步`) | **`3.35×`** |
+| **`c_bands`** WALL | `136.55s` (`12.41s/步`) | **`33.26s`** (`3.02s/步`) | **`4.11×`**（`ceg_ms` `32.2–35.0 ms`） |
+| **`vloc_psi`** WALL | `48.45s` *(67 calls)* | **`12.78s`** *(70 calls)* | **`3.79×`**（`aclnnIndexSelect` 紧凑 D2H 压降 `60×`） |
+| **`sum_band`** WALL | `12.77s` *(11 calls)* | **`4.62s`** *(11 calls)* | **`2.76×`**（设备端 `|ψ|²` 规约，D2H `1.42 GB → 8.8 MB`） |
+| **`calbec`** WALL | `12.65s` *(67 calls)* | **`1.92s`** *(70 calls)* | **`6.59×`**（4-way SIMD 全量 128-bit 哈希，命中 **`97.7%`**） |
+| **`add_vuspsi`** WALL | `12.39s` *(67 calls)* | **`2.84s`** *(70 calls)* | **`4.36×`**（`vkb` 缓存命中 **`97.7%`**） |
+| **`cdiaghg`** WALL | `15.10s` *(69 calls)* | **`6.77s`** *(69 calls)* | **`2.23×`**（OpenBLAS `OB=8` 协同） |
+
+* **非对称紧凑传输消融（`QECANN_COMPACT`）**：`QECANN_COMPACT=2` 同时在设备端启用 `aclnnScatter` + `aclnnIndexSelect` 时，`aclnnScatter` 在 `[160, 2.21M]` 触发 Vector Core 标量散射瓶颈（单次 `~200–250 ms`，`vloc_psi` 退化至 `30.47s`、`sum_band` 退化至 `9.59s`）；改为默认 `QECANN_COMPACT=1`（Host OpenMP scatter + Device `aclnnIndexSelect` gather）后，设备侧仅增加 `~4–6 ms`，但将 `vloc_psi` D2H 传输压降 `60×`、`avg_tot_ms` 从 `123–150 ms` 降至 **`89.7–110.2 ms`**（`vloc_psi` `15.96s → 12.78s`）。
 
 ### 1.5 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，`z: 0.750 → 0.765`）
 
@@ -89,7 +92,7 @@
 
 * `4×4` 对比：`PWSCF 58.02s → 14.21s`（`4.08×` WALL），`electrons 54.08s → 10.38s`（`5.21×`），`vloc_psi 41.16s → 3.74s`（`11.01×`，稳态 `8.28 vs 148.1 ms` = **`17.9×`**）。
 
-### 1.4 线程与并发扫描（`bench_c_s16_fs.in`）
+### 1.6 线程与并发扫描（`bench_c_s16_fs.in`）
 
 ![40 核 CPU 线程扫描与 910C 对比](docs/figs/cpu_thread_sweep.svg)
 
@@ -123,9 +126,10 @@
 qe-ascend/
 ├── README.MD                        # 本手册（纯 QE 主线）
 └── qe_bridge/
-    ├── benches/                     # 6 个基准输入文件
+    ├── benches/                     # 7 个基准输入文件
     │   ├── bench_c_dense.in         # 4 原子石墨 (24×24×60)
-    │   ├── bench_c_super16.in       # 16 原子石墨 (45×45×60)
+    │   ├── bench_c_super16.in       # 16 原子石墨 SCF (45×45×60)
+    │   ├── bench_c_s16_fs.in        # 16 原子石墨含力+应力 (45×45×60)
     │   ├── bench_c_s16_relax.in     # 16 原子 5 步 BFGS relax
     │   ├── bench_c_super32.in       # 32 原子石墨 (45×45×120)
     │   ├── bench_c_super64.in       # 64 原子石墨 (96×96×60)
@@ -155,16 +159,16 @@ qe-ascend/
 * 碳赝势 `C.UPF`（置于 `pseudo_dir='../../pseudo/'`，可在 QE 官方 SSSP / PSlibrary 获取并重命名）
 
 ### 4.2 编译 `libqecann_vloc.so`
+支持 CMake 或直接 `g++` 编译：
 ```bash
-cd qe_bridge/fft && mkdir -p build
-g++ -O3 -shared -fPIC -fopenmp qecann_vloc.cpp -o build/libqecann_vloc.so \
-  -I$ASCEND_HOME_PATH/include \
-  -L$ASCEND_HOME_PATH/lib64 \
-  -lascendcl -lnnopbase -lopapi -Wl,-rpath,$ASCEND_HOME_PATH/lib64
+cd qe_bridge/fft && cmake -B build && cmake --build build -j
+# 或手动 g++：
+# g++ -O3 -shared -fPIC -fopenmp qecann_vloc.cpp -o build/libqecann_vloc.so \
+#   -I$ASCEND_HOME_PATH/include -L$ASCEND_HOME_PATH/lib64 -lascendcl -lnnopbase -lopapi -Wl,-rpath,$ASCEND_HOME_PATH/lib64
 ```
 
 ### 4.3 给 QE 7.3.1 打补丁并链接 `pw.x`
-三个补丁脚本均支持命令行传参或环境变量 `$QE_ROOT` 指定 QE 源码根目录：
+三个补丁脚本均支持命令行传参或环境变量 `$QE_ROOT` 指定 QE 源码根目录（且内置非共线 `nspin=4` 防护与出错回退 CPU 路径，避免 MPI 挂死）：
 ```bash
 python3 qe_bridge/fft/patch_qe_vloc_sparse.py /path/to/q-e
 python3 qe_bridge/fft/patch_qe_sumband.py /path/to/q-e
@@ -175,12 +179,14 @@ cd /path/to/q-e && make pw -j32
 ```
 
 ### 4.4 运行基准
+> **注意路径与绑核**：输入文件中 `pseudo_dir='../../pseudo/'` 相对于执行目录解析，建议在 `q-e/test-suite/pw_vdw` 下运行（或修改 `pseudo_dir` 为绝对路径）。多 rank 兼容 OpenMPI / MPICH / Slurm（`OMPI_COMM_WORLD_LOCAL_RANK` / `MPI_LOCALRANKID` / `SLURM_LOCALID` / `QECANN_DEV_ID`）。
+
 ```bash
-# 910C 双 Die（推荐 2 ranks/die × OMP=4）
-OMP_NUM_THREADS=4 mpirun -np 4 ./bin/pw.x -nk 4 -in qe_bridge/benches/bench_c_super16.in
+# 910C 双 Die（推荐 2 ranks/die × OMP=4, OPENBLAS=8；建议加 --bind-to none 防止单核绑定限制 OpenBLAS 线程）
+OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=8 mpirun --bind-to none -np 4 ../../bin/pw.x -nk 4 -in bench_c_super128.in
 
 # 公平 CPU 纯 MPI 基线（未打补丁的 pw_cpu.x，40 核机器推荐 32×1）
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ./bin/pw_cpu.x -nk 8 -in qe_bridge/benches/bench_c_super32.in
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ../../bin/pw_cpu.x -nk 4 -in bench_c_super128.in
 ```
 
 *(注：`qe_bridge/fft/qecann_fft.asc` 为早期 V1 Vector Core 对比代码，仅供对照，不参与主线 `libqecann_vloc.so` 构建。)*
@@ -189,7 +195,7 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ./bin/pw_cpu.x -nk 8 -in 
 
 ## 5. 下一步路线图
 
-1. **2D Cooley-Tukey FFT 分解**：解决 `z ≥ 120` 网格下 $O(N^2)$ 稠密 `aclnnMm` 的缩放瓶颈。
-2. **`qecann_zgemm` 卸载**：针对 32 原子已升至 **`17.2%`** 的 `calbec / add_vuspsi / cdiaghg` 热点。
-3. **多流异步重叠**：将 H2D / Compute / D2H 流水化，进一步压缩 38.6% 的 PCIe 稳态开销。
-4. **更大体系 / 真实材料 `relax`**：`≥0.1 Å` 位移、`10–15` 步离子弛豫或 `PbBiO2Cl` 等大超胞验证。
+1. **定制 AscendC 向量化 G 空间 scatter**：绕开 `aclnnScatter` 标量瓶颈，补齐 H2D 侧 `60×` 压缩（已完成 D2H 侧 `aclnnIndexSelect` 紧凑 gather）。
+2. **通用材料与物理场景验证**：金属（非整数占据）、自旋极化（`nspin=2`）、多物种 USPP/PAW 催化 slab 与长程 `relax`（`≥20` 步）。
+3. **片内 UB 融合 AscendC 2D Cooley-Tukey**：针对 `N ≥ 160` 超大网格避免 `aclnnPermute` HBM 往返开销。
+4. **一键复现与原始日志归档**：补齐自动化 `repro.sh` 门禁与标准 `.patch` 补丁集。

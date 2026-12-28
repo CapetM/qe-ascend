@@ -13,7 +13,7 @@
 All benchmarks compare the patched `pw.x` on **1× Ascend 910C (dual-die, 2×64 GiB HBM)** against an unpatched **`pw_cpu.x` (FFTW3)** on the same **40-core single-socket ARM host** (`CANN 9.0.0`, `QE 7.3.1`).
 
 ### 1. Physical Accuracy & Convergence Parity
-* **Energy difference (`4 / 16 / 32 / 64 / 128` atoms):** `-2.06` to `-6.0 µeV/atom` (128-atom 5-kernel: **`-2.06 µeV/atom`**), `fftw` calls = **`0`**.
+* **Energy difference (`4 / 16 / 32 / 64 / 128` atoms):** `-2.28` to `-6.0 µeV/atom` (128-atom 5-kernel + device `|ψ|²` reduction + `aclnnIndexSelect` compact gather: **`-2.28 µeV/atom`**), `fftw` calls = **`0`**.
 * **Per-atom forces (16-atom 5-step BFGS `relax`, 240 components):** **`max_{i,α} |F_NPU - F_CPU| = 4.20e-07 Ry/bohr`** (below QE's 6-decimal printing resolution floor of `5e-7`).
 * **Stress & pressure:** `|Δσ| < 1e-8 Ry/bohr³`, `|ΔP| < 0.01 kbar`.
 
@@ -27,11 +27,11 @@ A full CPU thread sweep revealed severe OpenMP contention in `pw_cpu.x`: **pure 
 | **16 atoms (`bench_c_s16_fs.in`)** `PWSCF` | **`2.69s`** | `4.79s` *(incl. `~1.5s` cold start)* | `0.56×` *(equal-rank `4×1=11.08s` → `2.31×`)* |
 | **32 atoms (`bench_c_super32.in`)** `PWSCF` / `electrons` | `9.34s` / `8.06s` | **`8.40s` / `5.63s`** | **`1.11×` / `1.43×`** |
 | **64 atoms (`bench_c_super64.in`, 5-kernel)** `PWSCF` / `electrons` / `c_bands` | `24.85s` / `21.66s` / `18.03s` | **`19.66s` / `14.54s` / `8.94s`** | **`1.26×` / `1.49×` / `2.02×`** |
-| **128 atoms (`bench_c_super128.in`, 5-kernel)** `PWSCF` *(incl. cold start)* | `171.56s` | **`63.17s`** | **`2.72×`** |
-| **128 atoms (5-kernel)** `electrons` / `c_bands` | `153.84s` / `136.55s` | **`46.29s` / `32.34s`** | **`3.32×` / `4.22×`** *(per-iter: `3.02×` / `3.84×`)* |
-| **128 atoms (5-kernel)** `vloc_psi` / `add_vuspsi` / `calbec` / `sum_band` | `48.45s` / `12.39s` / `12.65s` / `12.77s` | **`15.01s` / `2.02s` / `1.46s` / `6.70s`** | **`3.23×` / `6.13×` / `8.66×` / `1.91×`** |
+| **128 atoms (`bench_c_super128.in`, 5-kernel, 11 iters)** `PWSCF` *(incl. cold start)* | `171.56s` | **`62.66s`** | **`2.74×`** |
+| **128 atoms (5-kernel, 11 iters)** `electrons` / `c_bands` | `153.84s` / `136.55s` | **`45.90s` / `33.26s`** | **`3.35×` / `4.11×`** *(exact 11-iter parity)* |
+| **128 atoms (5-kernel)** `vloc_psi` / `sum_band` / `calbec` / `add_vuspsi` | `48.45s` / `12.77s` / `12.65s` / `12.39s` | **`12.78s` / `4.62s` / `1.92s` / `2.84s`** | **`3.79×` / `2.76×` / `6.59×` / `4.36×`** |
 
-* **128-atom accuracy (`-1468.58780293 vs -1468.58778355 Ry`):** **`-2.06 µeV/atom`** (`vkb` HBM cache hit rate **`97.6%`**; split-real zero-copy transposed `cegterg` `ZGEMM` + zero-staging `sum_band` skipping empty bands).
+* **128-atom accuracy (`-1468.58780498 vs -1468.58778355 Ry`, both 11 SCF iters):** **`-2.28 µeV/atom`** (4-way SIMD full-buffer 128-bit `vkb` hash with **`97.7%`** hit rate; split-real transposed `cegterg` `ZGEMM`; device-side `sum_band` `|ψ|²` reduction cutting D2H from `1.42 GB` to `8.8 MB`; default `QECANN_COMPACT=1` host scatter + device `aclnnIndexSelect` gather cutting `vloc_psi` D2H by `60×`, while avoiding the `~200–250 ms` Vector-Core bottleneck observed with `aclnnScatter` at `QECANN_COMPACT=2`).
 * **64-atom accuracy (`-734.29249061 vs -734.29247304 Ry`, 9 SCF iters):** **`-3.74 µeV/atom`** (isolated `calbec + add_vuspsi` FP32 error is `+2.1e-7 Ry = 0.045 µeV/atom`).
 * **Roofline verification (`bench_ct_120.cpp`):** single-die dense `N=120` runs in **`1.355 ms` (`49.6 TFLOPS` FP32)**, outperforming pure-ACL 2D Cooley-Tukey (`32.4–36.1 ms`) by `24×` due to HBM permute traffic.
 
@@ -48,11 +48,7 @@ Packing 3D complex DFT into 5D `[B, D1, D2, 2, D3]` block `aclnnMm` calls (foldi
 
 ### 1. Build `libqecann_vloc.so`
 ```bash
-cd qe_bridge/fft && mkdir -p build
-g++ -O3 -shared -fPIC -fopenmp qecann_vloc.cpp -o build/libqecann_vloc.so \
-  -I$ASCEND_HOME_PATH/include \
-  -L$ASCEND_HOME_PATH/lib64 \
-  -lascendcl -lnnopbase -lopapi -Wl,-rpath,$ASCEND_HOME_PATH/lib64
+cd qe_bridge/fft && cmake -B build && cmake --build build -j
 ```
 
 ### 2. Patch Quantum ESPRESSO `7.3.1` and Link `pw.x`
@@ -67,21 +63,21 @@ cd /path/to/q-e && make pw -j32
 ```
 
 ### 3. Run Benchmarks
-Place a carbon pseudopotential named `C.UPF` (e.g., from SSSP / PSlibrary) under `pseudo_dir='../../pseudo/'`:
+Place a carbon pseudopotential named `C.UPF` (e.g., from SSSP / PSlibrary) under `pseudo_dir='../../pseudo/'` (run from `q-e/test-suite/pw_vdw` or set an absolute `pseudo_dir`):
 ```bash
-# Dual-die Ascend 910C (recommended: 2 ranks/die × OMP=4)
-OMP_NUM_THREADS=4 mpirun -np 4 ./bin/pw.x -nk 4 -in qe_bridge/benches/bench_c_super32.in
+# Dual-die Ascend 910C (recommended: 2 ranks/die × OMP=4, OPENBLAS=8)
+OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=8 mpirun --bind-to none -np 4 ../../bin/pw.x -nk 4 -in bench_c_super128.in
 
-# Fair pure-MPI CPU baseline (unpatched pw_cpu.x)
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ./bin/pw_cpu.x -nk 8 -in qe_bridge/benches/bench_c_super32.in
+# Fair pure-MPI CPU baseline (unpatched pw_cpu.x, 32×1 on 40-core host)
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ../../bin/pw_cpu.x -nk 4 -in bench_c_super128.in
 ```
 
 ---
 
 ## Current Limitations & Roadmap
-1. **Fused AscendC 2D Cooley-Tukey kernel** (on-chip UB transpose) for very large grids (`N ≥ 160`), avoiding the HBM permute overhead measured in `bench_ct_120.cpp`.
-2. **Subspace eigensolver (`cdiaghg`) & charge-mixing** offload to further reduce the remaining CPU fraction inside `electrons`.
-3. **100–200+ atom real-world systems** (catalysis slabs, multi-step `relax` / AIMD) to characterize HBM scaling up to `2×64 GiB`.
+1. **Custom vectorized AscendC G-space scatter** to pair with the `aclnnIndexSelect` compact gather (`QECANN_COMPACT=1`) without hitting `aclnnScatter`'s Vector-Core bottleneck.
+2. **Broader physics validation**: metallic systems (fractional occupations), spin-polarized (`nspin=2`), multi-species USPP/PAW catalysis slabs, and long-trajectory `relax` (`≥20` steps).
+3. **Fused AscendC 2D Cooley-Tukey kernel** (on-chip UB transpose) for very large grids (`N ≥ 160`), avoiding the HBM permute overhead measured in `bench_ct_120.cpp`.
 
 ## License
 Code and patch scripts in this repository are released under the [MIT License](LICENSE). Upstream Quantum ESPRESSO `7.3.1` is distributed separately under GPLv2.

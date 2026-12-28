@@ -9,9 +9,11 @@
 #include <vector>
 #include "acl/acl.h"
 #include "aclnnop/aclnn_add.h"
+#include "aclnnop/aclnn_index_select.h"
 #include "aclnnop/aclnn_mul.h"
 #include "aclnnop/aclnn_mm.h"
 #include "aclnnop/aclnn_permute.h"
+#include "aclnnop/aclnn_scatter.h"
 #include "aclnnop/aclnn_sub.h"
 
 constexpr double TWO_PI = 6.283185307179586476925286766559;
@@ -55,6 +57,20 @@ inline aclTensor *mk5d(void *p, int64_t d0, int64_t d1, int64_t d2, int64_t d3, 
     int64_t shape[5] = {d0, d1, d2, d3, d4};
     int64_t stride[5] = {d1 * d2 * d3 * d4, d2 * d3 * d4, d3 * d4, d4, 1};
     return aclCreateTensor(shape, 5, ACL_FLOAT, stride, 0, ACL_FORMAT_ND, shape, 5, p);
+}
+
+inline aclTensor *mk1dI64(void *p, int64_t n)
+{
+    int64_t shape[1] = {n};
+    int64_t stride[1] = {1};
+    return aclCreateTensor(shape, 1, ACL_INT64, stride, 0, ACL_FORMAT_ND, shape, 1, p);
+}
+
+inline aclTensor *mk2dI64(void *p, int64_t r, int64_t c)
+{
+    int64_t shape[2] = {r, c};
+    int64_t stride[2] = {c, 1};
+    return aclCreateTensor(shape, 2, ACL_INT64, stride, 0, ACL_FORMAT_ND, shape, 2, p);
 }
 
 void build_twiddle(int64_t n, double sign, double scale,
@@ -141,11 +157,60 @@ struct VlocState {
     double cbTotMs = 0.0, avTotMs = 0.0, cegTotMs = 0.0;
     int64_t cVkbN = 0, cVkbK = 0;
     bool vkbCValid = false, vkbNValid = false;
-    std::vector<double> vkbSigC, vkbSigN;
+    struct VkbHash { uint64_t h1 = 0, h2 = 0; int64_t n = 0, nkb = 0; bool operator==(const VkbHash &o) const { return h1 == o.h1 && h2 == o.h2 && n == o.n && nkb == o.nkb; } };
+    VkbHash vkbHashC, vkbHashN;
     size_t capVkbC = 0, capVkbN = 0, capZgA = 0, capZgB = 0, capZgC = 0;
     float *hZgA = nullptr, *hZgB = nullptr, *hZgC = nullptr, *hVkbTmp = nullptr;
     size_t capVkbTmp = 0;
     void *dVkbC = nullptr, *dVkbN = nullptr, *dZgA = nullptr, *dZgB = nullptr, *dZgC = nullptr;
+
+    // Compact G-space device scatter/gather buffers & cached index tables
+    size_t capCpt = 0, capIdx1 = 0, capIdx2 = 0;
+    float *hCpt = nullptr;
+    int64_t *hIdx2 = nullptr;
+    void *dCpt = nullptr, *dIdx1 = nullptr, *dIdx2 = nullptr;
+    std::vector<int64_t> idxCache1;
+    int64_t idxCacheB = 0;
+
+    int ensureCompact(size_t needCpt)
+    {
+        if (needCpt <= capCpt) return 0;
+        if (hCpt) aclrtFreeHost(hCpt);
+        if (dCpt) aclrtFree(dCpt);
+        size_t b = needCpt * sizeof(float);
+        CHECK_ACL(aclrtMallocHost(reinterpret_cast<void **>(&hCpt), b));
+        CHECK_ACL(aclrtMalloc(&dCpt, b, ACL_MEM_MALLOC_HUGE_FIRST));
+        capCpt = needCpt;
+        return 0;
+    }
+
+    int ensureIdx(const std::vector<int64_t> &idx1, int64_t B)
+    {
+        size_t n2 = idx1.size();
+        if (idxCache1 == idx1 && B <= idxCacheB) return 0;
+        if (n2 > capIdx1) {
+            if (dIdx1) aclrtFree(dIdx1);
+            CHECK_ACL(aclrtMalloc(&dIdx1, n2 * sizeof(int64_t), ACL_MEM_MALLOC_HUGE_FIRST));
+            capIdx1 = n2;
+        }
+        size_t need2 = static_cast<size_t>(B) * n2;
+        if (need2 > capIdx2) {
+            if (hIdx2) aclrtFreeHost(hIdx2);
+            if (dIdx2) aclrtFree(dIdx2);
+            CHECK_ACL(aclrtMallocHost(reinterpret_cast<void **>(&hIdx2), need2 * sizeof(int64_t)));
+            CHECK_ACL(aclrtMalloc(&dIdx2, need2 * sizeof(int64_t), ACL_MEM_MALLOC_HUGE_FIRST));
+            capIdx2 = need2;
+        }
+        #pragma omp parallel for schedule(static)
+        for (int64_t b = 0; b < B; ++b) {
+            std::memcpy(hIdx2 + static_cast<size_t>(b) * n2, idx1.data(), n2 * sizeof(int64_t));
+        }
+        CHECK_ACL(aclrtMemcpyAsync(dIdx1, n2 * sizeof(int64_t), hIdx2, n2 * sizeof(int64_t), ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        CHECK_ACL(aclrtMemcpyAsync(dIdx2, need2 * sizeof(int64_t), hIdx2, need2 * sizeof(int64_t), ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        idxCache1 = idx1;
+        idxCacheB = B;
+        return 0;
+    }
 
     int ensureZgB(size_t needB)
     {
@@ -227,9 +292,17 @@ struct VlocState {
         }
         uint32_t devCount = 1;
         if (aclrtGetDeviceCount(&devCount) != ACL_SUCCESS || devCount == 0) devCount = 1;
-        const char *lrankEnv = std::getenv("OMPI_COMM_WORLD_LOCAL_RANK");
-        int lrank = lrankEnv ? std::atoi(lrankEnv) : 0;
-        devId = lrank % static_cast<int>(devCount);
+        const char *devEnv = std::getenv("QECANN_DEV_ID");
+        if (devEnv && devEnv[0] != '\0') {
+            devId = std::atoi(devEnv) % static_cast<int>(devCount);
+        } else {
+            const char *lrankEnv = std::getenv("OMPI_COMM_WORLD_LOCAL_RANK");
+            if (!lrankEnv) lrankEnv = std::getenv("MPI_LOCALRANKID");
+            if (!lrankEnv) lrankEnv = std::getenv("SLURM_LOCALID");
+            if (!lrankEnv) lrankEnv = std::getenv("PMI_LOCAL_RANK");
+            int lrank = lrankEnv ? std::atoi(lrankEnv) : 0;
+            devId = lrank % static_cast<int>(devCount);
+        }
         CHECK_ACL(aclrtSetDevice(devId));
         CHECK_ACL(aclrtCreateStream(&stream));
         CHECK_ACL(aclrtCreateEvent(&evS));
@@ -371,6 +444,44 @@ struct VlocState {
         if (ensureWs(sz) != 0) return -3;
         CHECK_ACL(aclnnAdd(ws, sz, ex, stream));
         aclDestroyTensor(tA); aclDestroyTensor(tB); aclDestroyTensor(tO);
+        return 0;
+    }
+
+    int mul2d(void *a, void *b, void *o, int64_t M, int64_t N)
+    {
+        aclTensor *tA = mk2d(a, M, N), *tB = mk2d(b, M, N), *tO = mk2d(o, M, N);
+        uint64_t sz = 0; aclOpExecutor *ex = nullptr;
+        CHECK_ACL(aclnnMulGetWorkspaceSize(tA, tB, tO, &sz, &ex));
+        if (ensureWs(sz) != 0) return -3;
+        CHECK_ACL(aclnnMul(ws, sz, ex, stream));
+        aclDestroyTensor(tA); aclDestroyTensor(tB); aclDestroyTensor(tO);
+        return 0;
+    }
+
+    int scatter2d(void *zeroSelf, void *idx2, void *src, void *out, int64_t B, int64_t cols, int64_t n2)
+    {
+        aclTensor *tSelf = mk2d(zeroSelf, B, cols);
+        aclTensor *tIdx = mk2dI64(idx2, B, n2);
+        aclTensor *tSrc = mk2d(src, B, n2);
+        aclTensor *tOut = mk2d(out, B, cols);
+        uint64_t sz = 0; aclOpExecutor *ex = nullptr;
+        CHECK_ACL(aclnnScatterGetWorkspaceSize(tSelf, 1, tIdx, tSrc, 0, tOut, &sz, &ex));
+        if (ensureWs(sz) != 0) return -3;
+        CHECK_ACL(aclnnScatter(ws, sz, ex, stream));
+        aclDestroyTensor(tSelf); aclDestroyTensor(tIdx); aclDestroyTensor(tSrc); aclDestroyTensor(tOut);
+        return 0;
+    }
+
+    int indexSelect2d(void *src, void *idx1, void *out, int64_t B, int64_t cols, int64_t n2)
+    {
+        aclTensor *tSrc = mk2d(src, B, cols);
+        aclTensor *tIdx = mk1dI64(idx1, n2);
+        aclTensor *tOut = mk2d(out, B, n2);
+        uint64_t sz = 0; aclOpExecutor *ex = nullptr;
+        CHECK_ACL(aclnnIndexSelectGetWorkspaceSize(tSrc, 1, tIdx, tOut, &sz, &ex));
+        if (ensureWs(sz) != 0) return -3;
+        CHECK_ACL(aclnnIndexSelect(ws, sz, ex, stream));
+        aclDestroyTensor(tSrc); aclDestroyTensor(tIdx); aclDestroyTensor(tOut);
         return 0;
     }
 
@@ -549,28 +660,51 @@ void print_summary_atexit()
 
 struct AtExitReg { AtExitReg() { std::atexit(print_summary_atexit); } } g_atexit_reg;
 
-static void sample_vkb_sig(const double *vkb, int64_t lda, int64_t n, int64_t nkb, std::vector<double> &sig)
+static VlocState::VkbHash hash_vkb_full(const double *vkb, int64_t lda, int64_t n, int64_t nkb)
 {
-    const int64_t total = n * nkb;
-    const int64_t samples = std::min<int64_t>(512, total);
-    sig.resize(static_cast<size_t>(samples * 2 + 2));
-    sig[0] = static_cast<double>(n);
-    sig[1] = static_cast<double>(nkb);
-    int64_t step = std::max<int64_t>(1, total / samples);
-    for (int64_t s = 0; s < samples; ++s) {
-        int64_t idx = (s * step) % total;
-        int64_t j = idx / n;
-        int64_t p = idx - j * n;
-        size_t off = static_cast<size_t>(j * lda + p) * 2;
-        sig[2 + 2 * s] = vkb[off];
-        sig[2 + 2 * s + 1] = vkb[off + 1];
+    // SIMD-friendly deterministic full-buffer 128-bit hash across all n * nkb complex elements
+    std::vector<uint64_t> colH1(static_cast<size_t>(nkb), 0);
+    std::vector<uint64_t> colH2(static_cast<size_t>(nkb), 0);
+    #pragma omp parallel for schedule(static)
+    for (int64_t j = 0; j < nkb; ++j) {
+        const uint64_t *p = reinterpret_cast<const uint64_t *>(vkb + static_cast<size_t>(j * lda) * 2);
+        const int64_t words = 2 * n;
+        uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0;
+        int64_t w = 0;
+        for (; w + 3 < words; w += 4) {
+            uint64_t v0 = p[w], v1 = p[w + 1], v2 = p[w + 2], v3 = p[w + 3];
+            s0 += v0; s1 += v1; s2 += v2; s3 += v3;
+            x0 ^= v0; x1 ^= v1; x2 ^= v2; x3 ^= v3;
+        }
+        for (; w < words; ++w) { s0 += p[w]; x0 ^= p[w]; }
+        uint64_t h1 = (s0 * 0x9e3779b97f4a7c15ULL) ^ (s1 * 0xbf58476d1ce4e5b9ULL) ^
+                      (s2 * 0x94d049bb133111ebULL) ^ (s3 * 0x2545f4914f6cdd1dULL);
+        uint64_t h2 = (x0 * 0xbf58476d1ce4e5b9ULL) ^ (x1 * 0x94d049bb133111ebULL) ^
+                      (x2 * 0x2545f4914f6cdd1dULL) ^ (x3 * 0x9e3779b97f4a7c15ULL);
+        colH1[static_cast<size_t>(j)] = h1;
+        colH2[static_cast<size_t>(j)] = h2;
     }
+    uint64_t f1 = 14695981039346656037ULL, f2 = 0xcbf29ce484222325ULL;
+    for (int64_t j = 0; j < nkb; ++j) {
+        f1 = (f1 ^ colH1[static_cast<size_t>(j)]) * 1099511628211ULL;
+        f2 = (f2 ^ colH2[static_cast<size_t>(j)]) * 0x9e3779b97f4a7c15ULL;
+    }
+    return {f1, f2, n, nkb};
 }
 
 static bool zgemm_enabled()
 {
     const char *e = std::getenv("QECANN_ZGEMM");
     return !(e && e[0] == '0');
+}
+
+// QECANN_COMPACT: 0 = host scatter+gather, 1 (default) = host scatter + device aclnnIndexSelect gather, 2 = device aclnnScatter + aclnnIndexSelect
+static int compact_mode()
+{
+    const char *e = std::getenv("QECANN_COMPACT");
+    if (!e || e[0] == '\0') return 1;
+    return std::atoi(e);
 }
 
 } // namespace
@@ -824,47 +958,82 @@ int qecann_sum_band_3d_sparse(
     }
     const int32_t *idxPtr = idxBlk.data();
 
+    const bool useCompact = (compact_mode() >= 2);
+    static std::vector<int64_t> sbIdx1;
+    if (useCompact) {
+        sbIdx1.resize(static_cast<size_t>(2 * n));
+        for (int32_t i = 0; i < n; ++i) {
+            sbIdx1[static_cast<size_t>(i)] = static_cast<int64_t>(idxPtr[i]);
+            sbIdx1[static_cast<size_t>(n + i)] = static_cast<int64_t>(idxPtr[i] + d3i);
+        }
+    }
+
     for (size_t off = 0; off < active.size(); off += static_cast<size_t>(maxB)) {
         int64_t B = static_cast<int64_t>(std::min<size_t>(static_cast<size_t>(maxB), active.size() - off));
         size_t blkElems = static_cast<size_t>(B) * blkPerBand;
         size_t blkBytes = blkElems * sizeof(float);
         if (g_vloc.ensureBlkBufs(blkElems, n3d) != 0) return -2;
 
-        #pragma omp parallel for schedule(static)
-        for (int64_t bi = 0; bi < B; ++bi) {
-            int32_t b = active[off + static_cast<size_t>(bi)];
-            float *blk = g_vloc.hBlkIn + static_cast<size_t>(bi) * blkPerBand;
-            std::memset(blk, 0, blkPerBand * sizeof(float));
-            const double *pb = psi_interleaved + static_cast<size_t>(b) * stridePsi;
-            for (int32_t i = 0; i < n; ++i) {
-                int32_t idx = idxPtr[i];
-                blk[idx] = static_cast<float>(pb[2 * i]);
-                blk[idx + d3i] = static_cast<float>(pb[2 * i + 1]);
+        if (useCompact) {
+            int64_t n2 = 2 * static_cast<int64_t>(n);
+            size_t cptElems = static_cast<size_t>(B) * static_cast<size_t>(n2);
+            if (g_vloc.ensureCompact(cptElems) != 0) return -2;
+            if (g_vloc.ensureIdx(sbIdx1, B) != 0) return -2;
+            #pragma omp parallel for schedule(static)
+            for (int64_t bi = 0; bi < B; ++bi) {
+                int32_t b = active[off + static_cast<size_t>(bi)];
+                float *row = g_vloc.hCpt + static_cast<size_t>(bi) * n2;
+                const double *pb = psi_interleaved + static_cast<size_t>(b) * stridePsi;
+                for (int32_t i = 0; i < n; ++i) {
+                    row[i] = static_cast<float>(pb[2 * i]);
+                    row[n + i] = static_cast<float>(pb[2 * i + 1]);
+                }
             }
+            CHECK_ACL(aclrtMemcpyAsync(g_vloc.dCpt, cptElems * sizeof(float), g_vloc.hCpt,
+                                       cptElems * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+            CHECK_ACL(aclrtMemsetAsync(g_vloc.dBlkB, blkBytes, 0, blkBytes, g_vloc.stream));
+            if (g_vloc.scatter2d(g_vloc.dBlkB, g_vloc.dIdx2, g_vloc.dCpt, g_vloc.dBlkA, B, static_cast<int64_t>(blkPerBand), n2)) return -5;
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (int64_t bi = 0; bi < B; ++bi) {
+                int32_t b = active[off + static_cast<size_t>(bi)];
+                float *blk = g_vloc.hBlkIn + static_cast<size_t>(bi) * blkPerBand;
+                std::memset(blk, 0, blkPerBand * sizeof(float));
+                const double *pb = psi_interleaved + static_cast<size_t>(b) * stridePsi;
+                for (int32_t i = 0; i < n; ++i) {
+                    int32_t idx = idxPtr[i];
+                    blk[idx] = static_cast<float>(pb[2 * i]);
+                    blk[idx + d3i] = static_cast<float>(pb[2 * i + 1]);
+                }
+            }
+            CHECK_ACL(aclrtMemcpyAsync(g_vloc.dBlkA, blkBytes, g_vloc.hBlkIn, blkBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
         }
-
-        CHECK_ACL(aclrtMemcpyAsync(g_vloc.dBlkA, blkBytes, g_vloc.hBlkIn, blkBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
         if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w3ib, g_vloc.dBlkB, B * D1 * D2, 2 * D3, 2 * D3)) return -5;
         if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D1, D2, 2, D3, 0, 1, 4, 3, 2)) return -5;
         if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w2ib, g_vloc.dBlkB, B * D1 * D3, 2 * D2, 2 * D2)) return -5;
         if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D1, D3, 2, D2, 0, 2, 4, 3, 1)) return -5;
         if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w1ib, g_vloc.dBlkB, B * D3 * D2, 2 * D1, 2 * D1)) return -5;
         if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D3, D2, 2, D1, 0, 4, 2, 3, 1)) return -5;
-        CHECK_ACL(aclrtMemcpyAsync(g_vloc.hBlkOut, blkBytes, g_vloc.dBlkA, blkBytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
+        // Device-side |psi|^2 weighted reduction: cuts D2H traffic & CPU work by B (up to 160x)
+        if (g_vloc.ensureZgBufs(static_cast<size_t>(B), 1) != 0) return -2;
+        for (int64_t bi = 0; bi < B; ++bi) {
+            g_vloc.hZgA[bi] = static_cast<float>(wg[active[off + static_cast<size_t>(bi)]]);
+        }
+        CHECK_ACL(aclrtMemcpyAsync(g_vloc.dZgA, static_cast<size_t>(B) * sizeof(float), g_vloc.hZgA,
+                                   static_cast<size_t>(B) * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+        if (g_vloc.mul2d(g_vloc.dBlkA, g_vloc.dBlkA, g_vloc.dBlkB, B, static_cast<int64_t>(blkPerBand))) return -5;
+        if (g_vloc.mm(g_vloc.dZgA, g_vloc.dBlkB, g_vloc.dBlkA, 1, B, static_cast<int64_t>(blkPerBand))) return -5;
+        size_t redBytes = blkPerBand * sizeof(float);
+        CHECK_ACL(aclrtMemcpyAsync(g_vloc.hBlkOut, redBytes, g_vloc.dBlkA, redBytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
         CHECK_ACL(aclrtSynchronizeStream(g_vloc.stream));
 
         #pragma omp parallel for schedule(static)
         for (size_t r = 0; r < rowsPerBand; ++r) {
+            const float *re2 = g_vloc.hBlkOut + r * 2 * d3s;
+            const float *im2 = re2 + d3s;
             double *dst = rho_r + r * d3s;
-            for (int64_t bi = 0; bi < B; ++bi) {
-                double w = wg[active[off + static_cast<size_t>(bi)]];
-                const float *re = g_vloc.hBlkOut + static_cast<size_t>(bi) * blkPerBand + r * 2 * d3s;
-                const float *im = re + d3s;
-                for (size_t c = 0; c < d3s; ++c) {
-                    double xr = static_cast<double>(re[c]);
-                    double xi = static_cast<double>(im[c]);
-                    dst[c] += w * (xr * xr + xi * xi);
-                }
+            for (size_t c = 0; c < d3s; ++c) {
+                dst[c] += static_cast<double>(re2[c]) + static_cast<double>(im2[c]);
             }
         }
     }
@@ -1041,25 +1210,64 @@ int qecann_vloc_psi_3d_sparse(
         return 0;
     }
 
-    #pragma omp parallel for schedule(static)
-    for (int64_t b = 0; b < B; ++b) {
-        float *blk = g_vloc.hBlkIn + static_cast<size_t>(b) * blkPerBand;
-        std::memset(blk, 0, blkPerBand * sizeof(float));
-        const double *pb = psi_interleaved + static_cast<size_t>(b) * stridePsi;
+    const int cMode = compact_mode();
+    const bool useScatter = (cMode >= 2);
+    const bool useGather = (cMode >= 1);
+    int64_t n2 = 2 * static_cast<int64_t>(n);
+    size_t cptElems = static_cast<size_t>(B) * static_cast<size_t>(n2);
+    size_t cptBytes = cptElems * sizeof(float);
+
+    if (useGather) {
+        static std::vector<int64_t> vlIdx1;
+        vlIdx1.resize(static_cast<size_t>(n2));
         for (int32_t i = 0; i < n; ++i) {
-            int32_t off = idxPtr[i];
-            blk[off] = static_cast<float>(pb[2 * i]);
-            blk[off + d3i] = static_cast<float>(pb[2 * i + 1]);
+            vlIdx1[static_cast<size_t>(i)] = static_cast<int64_t>(idxPtr[i]);
+            vlIdx1[static_cast<size_t>(n + i)] = static_cast<int64_t>(idxPtr[i] + d3i);
+        }
+        if (g_vloc.ensureCompact(cptElems) != 0) return -2;
+        if (g_vloc.ensureIdx(vlIdx1, useScatter ? B : 1) != 0) return -2;
+    }
+
+    if (useScatter) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t b = 0; b < B; ++b) {
+            float *row = g_vloc.hCpt + static_cast<size_t>(b) * n2;
+            const double *pb = psi_interleaved + static_cast<size_t>(b) * stridePsi;
+            for (int32_t i = 0; i < n; ++i) {
+                row[i] = static_cast<float>(pb[2 * i]);
+                row[n + i] = static_cast<float>(pb[2 * i + 1]);
+            }
+        }
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int64_t b = 0; b < B; ++b) {
+            float *blk = g_vloc.hBlkIn + static_cast<size_t>(b) * blkPerBand;
+            std::memset(blk, 0, blkPerBand * sizeof(float));
+            const double *pb = psi_interleaved + static_cast<size_t>(b) * stridePsi;
+            for (int32_t i = 0; i < n; ++i) {
+                int32_t off = idxPtr[i];
+                blk[off] = static_cast<float>(pb[2 * i]);
+                blk[off + d3i] = static_cast<float>(pb[2 * i + 1]);
+            }
         }
     }
     auto t1 = std::chrono::steady_clock::now();
 
-    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dBlkA, blkBytes, g_vloc.hBlkIn, blkBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+    if (useScatter) {
+        CHECK_ACL(aclrtMemcpyAsync(g_vloc.dCpt, cptBytes, g_vloc.hCpt, cptBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+    } else {
+        CHECK_ACL(aclrtMemcpyAsync(g_vloc.dBlkA, blkBytes, g_vloc.hBlkIn, blkBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+    }
     if (vChanged) {
         CHECK_ACL(aclrtMemcpyAsync(g_vloc.dVraw, vBytes, g_vloc.hV, vBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
     }
 
     CHECK_ACL(aclrtRecordEvent(g_vloc.evS, g_vloc.stream));
+
+    if (useScatter) {
+        CHECK_ACL(aclrtMemsetAsync(g_vloc.dBlkB, blkBytes, 0, blkBytes, g_vloc.stream));
+        if (g_vloc.scatter2d(g_vloc.dBlkB, g_vloc.dIdx2, g_vloc.dCpt, g_vloc.dBlkA, B, static_cast<int64_t>(blkPerBand), n2)) return -5;
+    }
 
     if (vChanged) {
         if (g_vloc.perm(g_vloc.dVraw, g_vloc.dVperm, 1, D1, D2, D3, 0, 3, 2, 1)) return -5;
@@ -1087,23 +1295,43 @@ int qecann_vloc_psi_3d_sparse(
     if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D1, D3, 2, D2, 0, 1, 4, 3, 2)) return -5;
     if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w3fb, g_vloc.dBlkB, B * D1 * D2, 2 * D3, 2 * D3)) return -5;
 
+    if (useGather) {
+        if (g_vloc.indexSelect2d(g_vloc.dBlkB, g_vloc.dIdx1, g_vloc.dCpt, B, static_cast<int64_t>(blkPerBand), n2)) return -5;
+    }
+
     CHECK_ACL(aclrtRecordEvent(g_vloc.evE, g_vloc.stream));
 
-    CHECK_ACL(aclrtMemcpyAsync(g_vloc.hBlkOut, blkBytes, g_vloc.dBlkB, blkBytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
+    if (useGather) {
+        CHECK_ACL(aclrtMemcpyAsync(g_vloc.hCpt, cptBytes, g_vloc.dCpt, cptBytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
+    } else {
+        CHECK_ACL(aclrtMemcpyAsync(g_vloc.hBlkOut, blkBytes, g_vloc.dBlkB, blkBytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
+    }
     CHECK_ACL(aclrtSynchronizeStream(g_vloc.stream));
     auto t2 = std::chrono::steady_clock::now();
 
     float ms = 0.0f;
     aclrtEventElapsedTime(&ms, g_vloc.evS, g_vloc.evE);
 
-    #pragma omp parallel for schedule(static)
-    for (int64_t b = 0; b < B; ++b) {
-        const float *oblk = g_vloc.hBlkOut + static_cast<size_t>(b) * blkPerBand;
-        double *hb = hpsi_interleaved + static_cast<size_t>(b) * stridePsi;
-        for (int32_t i = 0; i < n; ++i) {
-            int32_t off = idxPtr[i];
-            hb[2 * i] += static_cast<double>(oblk[off]);
-            hb[2 * i + 1] += static_cast<double>(oblk[off + d3i]);
+    if (useGather) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t b = 0; b < B; ++b) {
+            const float *row = g_vloc.hCpt + static_cast<size_t>(b) * n2;
+            double *hb = hpsi_interleaved + static_cast<size_t>(b) * stridePsi;
+            for (int32_t i = 0; i < n; ++i) {
+                hb[2 * i] += static_cast<double>(row[i]);
+                hb[2 * i + 1] += static_cast<double>(row[n + i]);
+            }
+        }
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int64_t b = 0; b < B; ++b) {
+            const float *oblk = g_vloc.hBlkOut + static_cast<size_t>(b) * blkPerBand;
+            double *hb = hpsi_interleaved + static_cast<size_t>(b) * stridePsi;
+            for (int32_t i = 0; i < n; ++i) {
+                int32_t off = idxPtr[i];
+                hb[2 * i] += static_cast<double>(oblk[off]);
+                hb[2 * i + 1] += static_cast<double>(oblk[off + d3i]);
+            }
         }
     }
     auto t3 = std::chrono::steady_clock::now();
@@ -1150,9 +1378,8 @@ int qecann_calbec_k(
     size_t cElems = static_cast<size_t>(M) * static_cast<size_t>(2 * N);
     if (g_vloc.ensureZgBufs(aElems, cElems) != 0) return -2;
 
-    std::vector<double> sig;
-    sample_vkb_sig(beta_dp, lda, K, N, sig);
-    bool hit = g_vloc.vkbCValid && g_vloc.vkbSigC == sig;
+    auto h = hash_vkb_full(beta_dp, lda, K, N);
+    bool hit = g_vloc.vkbCValid && g_vloc.vkbHashC == h;
     if (!hit) {
         if (vkbElems > g_vloc.capVkbC) {
             if (g_vloc.dVkbC) aclrtFree(g_vloc.dVkbC);
@@ -1179,7 +1406,7 @@ int qecann_calbec_k(
         }
         CHECK_ACL(aclrtMemcpyAsync(g_vloc.dVkbC, vkbElems * sizeof(float), B,
                                    vkbElems * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
-        g_vloc.vkbSigC = std::move(sig);
+        g_vloc.vkbHashC = h;
         g_vloc.vkbCValid = true;
     } else {
         g_vloc.cbHits++;
@@ -1237,9 +1464,8 @@ int qecann_add_vuspsi_k(
     size_t cElems = static_cast<size_t>(M) * static_cast<size_t>(2 * N);
     if (g_vloc.ensureZgBufs(aElems, cElems) != 0) return -2;
 
-    std::vector<double> sig;
-    sample_vkb_sig(vkb_dp, lda, N, K, sig);
-    bool hit = g_vloc.vkbNValid && g_vloc.vkbSigN == sig;
+    auto h = hash_vkb_full(vkb_dp, lda, N, K);
+    bool hit = g_vloc.vkbNValid && g_vloc.vkbHashN == h;
     if (!hit) {
         if (vkbElems > g_vloc.capVkbN) {
             if (g_vloc.dVkbN) aclrtFree(g_vloc.dVkbN);
@@ -1266,7 +1492,7 @@ int qecann_add_vuspsi_k(
         }
         CHECK_ACL(aclrtMemcpyAsync(g_vloc.dVkbN, vkbElems * sizeof(float), V,
                                    vkbElems * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
-        g_vloc.vkbSigN = std::move(sig);
+        g_vloc.vkbHashN = h;
         g_vloc.vkbNValid = true;
     } else {
         g_vloc.avHits++;

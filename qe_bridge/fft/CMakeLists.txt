@@ -1,21 +1,31 @@
 cmake_minimum_required(VERSION 3.16)
+project(qecann_vloc LANGUAGES CXX)
 
-find_package(ASC REQUIRED HINTS $ENV{ASCEND_INSTALL_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-project(qecann_fft LANGUAGES ASC CXX)
+find_package(OpenMP REQUIRED)
 
-if((NOT DEFINED NPU_ARCH OR "${NPU_ARCH}" STREQUAL "") AND DEFINED ENV{NPU_ARCH} AND NOT "$ENV{NPU_ARCH}" STREQUAL "")
-    set(NPU_ARCH "$ENV{NPU_ARCH}" CACHE STRING "AscendC --npu-arch" FORCE)
+if(DEFINED ENV{ASCEND_HOME_PATH} AND NOT "$ENV{ASCEND_HOME_PATH}" STREQUAL "")
+    set(ASCEND_ROOT "$ENV{ASCEND_HOME_PATH}")
+elseif(DEFINED ENV{ASCEND_INSTALL_PATH} AND NOT "$ENV{ASCEND_INSTALL_PATH}" STREQUAL "")
+    set(ASCEND_ROOT "$ENV{ASCEND_INSTALL_PATH}")
+else()
+    set(ASCEND_ROOT "/usr/local/Ascend/ascend-toolkit/latest")
 endif()
-if(NOT DEFINED NPU_ARCH OR "${NPU_ARCH}" STREQUAL "")
-    set(NPU_ARCH "dav-2201" CACHE STRING "AscendC --npu-arch")
-endif()
 
-add_library(qecann_fft SHARED qecann_fft.asc)
-set_target_properties(qecann_fft PROPERTIES POSITION_INDEPENDENT_CODE ON OUTPUT_NAME "qecann_fft")
-target_compile_options(qecann_fft PRIVATE
-    $<$<COMPILE_LANGUAGE:ASC>:--npu-arch=${NPU_ARCH}>
-    -O2
-    -lineinfo
-    "-gdwarf-4"
+add_library(qecann_vloc SHARED qecann_vloc.cpp)
+target_include_directories(qecann_vloc PRIVATE "${ASCEND_ROOT}/include")
+target_link_directories(qecann_vloc PRIVATE "${ASCEND_ROOT}/lib64")
+target_link_libraries(qecann_vloc PRIVATE
+    ascendcl
+    nnopbase
+    opapi
+    OpenMP::OpenMP_CXX
+)
+target_compile_options(qecann_vloc PRIVATE -O3 -fPIC)
+set_target_properties(qecann_vloc PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    BUILD_RPATH "${ASCEND_ROOT}/lib64"
+    INSTALL_RPATH "${ASCEND_ROOT}/lib64"
 )
