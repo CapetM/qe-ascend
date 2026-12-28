@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 350" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif">
+  <rect width="820" height="350" fill="#ffffff" rx="10"/>
+  <rect x="1" y="1" width="818" height="348" fill="none" stroke="#e2e8f0" rx="10"/>
+
+  <!-- Title -->
+  <text x="410" y="34" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">32-Atom Crossover vs. 32-Core Pure MPI CPU &amp; Hotspot Migration</text>
+  <text x="410" y="54" text-anchor="middle" font-size="12" fill="#64748b">Ascend 910C (4x4, incl. cold start) crosses over 32-core CPU (32x1) at 32 atoms; non-FFT share doubles</text>
+
+  <!-- Left panel: 32-atom Wall Time (0 to 10s, y=275 down to y=95 -> 18 px/s) -->
+  <text x="235" y="84" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">32-Atom Wall Time (s, lower is better)</text>
+  <g stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3">
+    <line x1="70" y1="275" x2="400" y2="275"/>
+    <line x1="70" y1="239" x2="400" y2="239"/>
+    <line x1="70" y1="203" x2="400" y2="203"/>
+    <line x1="70" y1="167" x2="400" y2="167"/>
+    <line x1="70" y1="131" x2="400" y2="131"/>
+    <line x1="70" y1="95" x2="400" y2="95"/>
+  </g>
+  <g font-size="11" fill="#475569" text-anchor="end">
+    <text x="62" y="279">0</text>
+    <text x="62" y="243">2s</text>
+    <text x="62" y="207">4s</text>
+    <text x="62" y="171">6s</text>
+    <text x="62" y="135">8s</text>
+    <text x="62" y="99">10s</text>
+  </g>
+
+  <!-- PWSCF: CPU 32x1=9.34 (h=168,y=107), 910C 4x4=9.18 (h=165,y=110) -->
+  <rect x="92" y="107" width="32" height="168" fill="#64748b" rx="2"/>
+  <text x="108" y="101" text-anchor="middle" font-size="10" fill="#334155">9.34</text>
+  <rect x="128" y="110" width="32" height="165" fill="#059669" rx="2"/>
+  <text x="144" y="104" text-anchor="middle" font-size="10" font-weight="700" fill="#047857">9.18</text>
+  <text x="126" y="294" text-anchor="middle" font-size="11" fill="#334155">PWSCF</text>
+
+  <!-- electrons: CPU 32x1=8.06 (h=145,y=130), 910C 4x4=6.33 (h=114,y=161) -->
+  <rect x="196" y="130" width="32" height="145" fill="#64748b" rx="2"/>
+  <text x="212" y="124" text-anchor="middle" font-size="10" fill="#334155">8.06</text>
+  <rect x="232" y="161" width="32" height="114" fill="#059669" rx="2"/>
+  <text x="248" y="155" text-anchor="middle" font-size="10" font-weight="700" fill="#047857">6.33</text>
+  <text x="230" y="294" text-anchor="middle" font-size="11" fill="#334155">electrons</text>
+  <text x="248" y="143" text-anchor="middle" font-size="9" font-weight="700" fill="#047857">1.27x</text>
+
+  <!-- vloc_psi: CPU 32x1=3.20 (h=58,y=217), 910C 4x4=2.72 (h=49,y=226) -->
+  <rect x="300" y="217" width="32" height="58" fill="#64748b" rx="2"/>
+  <text x="316" y="211" text-anchor="middle" font-size="10" fill="#334155">3.20</text>
+  <rect x="336" y="226" width="32" height="49" fill="#059669" rx="2"/>
+  <text x="352" y="220" text-anchor="middle" font-size="10" font-weight="700" fill="#047857">2.72</text>
+  <text x="334" y="294" text-anchor="middle" font-size="11" fill="#334155">vloc_psi</text>
+
+  <line x1="70" y1="95" x2="70" y2="275" stroke="#334155" stroke-width="1.5"/>
+  <line x1="70" y1="275" x2="400" y2="275" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Right panel: Non-FFT share (16 vs 32 atoms) -->
+  <text x="615" y="84" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Non-FFT Hotspot Share (ZGEMM Signal)</text>
+  <g stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3">
+    <line x1="470" y1="275" x2="770" y2="275"/>
+    <line x1="470" y1="230" x2="770" y2="230"/>
+    <line x1="470" y1="185" x2="770" y2="185"/>
+    <line x1="470" y1="140" x2="770" y2="140"/>
+    <line x1="470" y1="95" x2="770" y2="95"/>
+  </g>
+  <g font-size="11" fill="#475569" text-anchor="end">
+    <text x="462" y="279">0%</text>
+    <text x="462" y="234">5%</text>
+    <text x="462" y="189">10%</text>
+    <text x="462" y="144">15%</text>
+    <text x="462" y="99">20%</text>
+  </g>
+
+  <!-- 16 atoms: 9.1% (h=82, y=193) -->
+  <rect x="520" y="193" width="68" height="82" fill="#3b82f6" rx="3"/>
+  <text x="554" y="186" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">9.1%</text>
+  <text x="554" y="294" text-anchor="middle" font-size="11" fill="#334155">16 Atoms</text>
+  <text x="554" y="308" text-anchor="middle" font-size="10" fill="#64748b">(nbnd=40)</text>
+
+  <!-- 32 atoms: 17.2% (h=155, y=120) -->
+  <rect x="650" y="120" width="68" height="155" fill="#dc2626" rx="3"/>
+  <text x="684" y="113" text-anchor="middle" font-size="12" font-weight="700" fill="#b91c1c">17.2%</text>
+  <text x="684" y="294" text-anchor="middle" font-size="11" fill="#334155">32 Atoms</text>
+  <text x="684" y="308" text-anchor="middle" font-size="10" fill="#64748b">(nbnd=80)</text>
+
+  <line x1="470" y1="95" x2="470" y2="275" stroke="#334155" stroke-width="1.5"/>
+  <line x1="470" y1="275" x2="770" y2="275" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Legend -->
+  <g font-size="11" fill="#334155">
+    <rect x="135" y="324" width="12" height="12" fill="#64748b" rx="2"/>
+    <text x="153" y="334">CPU 32x1 (True Optimum)</text>
+    <rect x="315" y="324" width="12" height="12" fill="#059669" rx="2"/>
+    <text x="333" y="334">Ascend 910C 4x4 (incl. cold start)</text>
+    <rect x="545" y="324" width="12" height="12" fill="#dc2626" rx="2"/>
+    <text x="563" y="334">calbec + add_vuspsi + cdiaghg</text>
+  </g>
+</svg>

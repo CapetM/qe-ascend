@@ -1,10 +1,20 @@
 #!/usr/bin/env python3
 """Patch QE 7.3.1 PW/src/sum_band.f90 (sum_band_k) to offload invFFT3D + |psi|^2 to libqecann_vloc.so."""
+import os
 from pathlib import Path
 import shutil
+import sys
 
-SB_F90 = Path("/mnt/workspace/qe_ascend/q-e/PW/src/sum_band.f90")
-SB_BAK = Path("/mnt/workspace/qe_ascend/q-e/PW/src/sum_band.f90.bak")
+def resolve_qe_root() -> Path:
+    raw = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("QE_ROOT", "/mnt/workspace/qe_ascend/q-e")
+    root = Path(raw).expanduser().resolve()
+    if not (root / "PW" / "src" / "sum_band.f90").exists():
+        raise SystemExit(f"ERROR: Could not find PW/src/sum_band.f90 under {root}\nUsage: python3 {sys.argv[0]} /path/to/q-e")
+    return root
+
+QE_ROOT = resolve_qe_root()
+SB_F90 = QE_ROOT / "PW" / "src" / "sum_band.f90"
+SB_BAK = QE_ROOT / "PW" / "src" / "sum_band.f90.bak"
 
 if not SB_BAK.exists():
     shutil.copy2(SB_F90, SB_BAK)

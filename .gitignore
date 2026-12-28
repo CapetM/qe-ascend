@@ -1,22 +1,28 @@
-# build artifacts / caches
+# Build artifacts & binaries
+build/
+build_*/
+*.o
+*.so
+*.a
+*.x
+*.mod
+
+# Logs & QE scratch output
+*.out
+*.log
+tmp_*/
+*.save/
+*.wfc*
+*.mix*
+
+# Backups & editor/OS noise
+*.bak
+*.swp
 __pycache__/
 *.pyc
-add_test/build/
-add_test/build_*/
-qe_bridge/build/
-qe_bridge/fft/build/
-
-# IDE / tool state
-add_test/.arts/
+.DS_Store
+Thumbs.db
 .vscode/
-.idea/
 
-# redundant archives (datasets/ is tracked directly)
-datasets.zip
-
-# local scratch
-*.tmp
-*.log
-
-# workbuddy memory
-.workbuddy/
+# Personal notes
+*.miora

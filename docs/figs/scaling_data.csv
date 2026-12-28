@@ -1,3 +1,0 @@
-﻿system,natoms,nbnd,nk,grid_points,metric,cpu_cores,wall_cpu_s,wall_910c_s,speedup,note
-bench_c_dense,4,12,8x8x4,34560,electrons,16,1.45,1.05,1.38,"4-atom cell, -np 4 -nk 4 OMP=4; electrons timer"
-bench_c_super16,16,40,4x4x2,121500,PWSCF,16,14.57,4.55,3.20,"16-atom supercell, -np 4 -nk 4 OMP=4; includes ~1.47 s one-off cold start"

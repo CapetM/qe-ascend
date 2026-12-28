@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 400" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif">
+  <rect width="820" height="400" fill="#ffffff" rx="10"/>
+  <rect x="1" y="1" width="818" height="398" fill="none" stroke="#e2e8f0" rx="10"/>
+
+  <!-- Title -->
+  <text x="410" y="34" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">40-Core ARM CPU Thread Sweep vs. Ascend 910C (16-Atom bench_c_s16_fs.in)</text>
+  <text x="410" y="54" text-anchor="middle" font-size="12" fill="#64748b">PWSCF Wall Time (seconds, lower is better) — OpenMP contention inflates 4x4 to 5.57x slower than pure MPI 32x1</text>
+
+  <!-- Gridlines (y from 0 to 25s, mapped to y=320 down to y=80 -> 9.6 px/s) -->
+  <g stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3">
+    <line x1="70" y1="320" x2="780" y2="320"/>
+    <line x1="70" y1="272" x2="780" y2="272"/>
+    <line x1="70" y1="224" x2="780" y2="224"/>
+    <line x1="70" y1="176" x2="780" y2="176"/>
+    <line x1="70" y1="128" x2="780" y2="128"/>
+    <line x1="70" y1="80" x2="780" y2="80"/>
+  </g>
+
+  <!-- Y Axis Labels -->
+  <g font-size="11" fill="#475569" text-anchor="end">
+    <text x="62" y="324">0</text>
+    <text x="62" y="276">5s</text>
+    <text x="62" y="228">10s</text>
+    <text x="62" y="180">15s</text>
+    <text x="62" y="132">20s</text>
+    <text x="62" y="84">25s</text>
+  </g>
+
+  <!-- Reference line: 910C 4x4 = 4.79s (y = 320 - 4.79*9.6 = 274.0) -->
+  <line x1="70" y1="274" x2="780" y2="274" stroke="#dc2626" stroke-width="2" stroke-dasharray="6,4"/>
+  <rect x="526" y="254" width="248" height="18" fill="#fef2f2" rx="4"/>
+  <text x="650" y="267" text-anchor="middle" font-size="11" font-weight="600" fill="#b91c1c">910C 4x4 = 4.79s (incl. ~1.5s cold start)</text>
+
+  <!-- Bars: 10 configs, width=42, step=68, start x=88 -->
+  <!-- 4x10: 173.02s (truncated bar at 25s with break marks) -->
+  <rect x="88" y="80" width="42" height="240" fill="#94a3b8" rx="3"/>
+  <polygon points="86,108 132,100 132,106 86,114" fill="#ffffff"/>
+  <text x="109" y="73" text-anchor="middle" font-size="11" font-weight="700" fill="#475569">173.0s</text>
+  <text x="109" y="338" text-anchor="middle" font-size="11" fill="#334155">4x10</text>
+
+  <!-- 4x8: 20.85s (h=200.2, y=119.8) -->
+  <rect x="156" y="120" width="42" height="200" fill="#94a3b8" rx="3"/>
+  <text x="177" y="114" text-anchor="middle" font-size="11" fill="#334155">20.85</text>
+  <text x="177" y="338" text-anchor="middle" font-size="11" fill="#334155">4x8</text>
+
+  <!-- 4x4: 14.97s (old hybrid baseline, h=143.7, y=176.3) -->
+  <rect x="224" y="176" width="42" height="144" fill="#f59e0b" rx="3"/>
+  <text x="245" y="170" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">14.97</text>
+  <text x="245" y="338" text-anchor="middle" font-size="11" font-weight="600" fill="#b45309">4x4</text>
+
+  <!-- 4x2: 14.20s (h=136.3, y=183.7) -->
+  <rect x="292" y="184" width="42" height="136" fill="#cbd5e1" rx="3"/>
+  <text x="313" y="178" text-anchor="middle" font-size="11" fill="#334155">14.20</text>
+  <text x="313" y="338" text-anchor="middle" font-size="11" fill="#334155">4x2</text>
+
+  <!-- 4x1: 11.08s (h=106.4, y=213.6) -->
+  <rect x="360" y="214" width="42" height="106" fill="#3b82f6" rx="3"/>
+  <text x="381" y="208" text-anchor="middle" font-size="11" fill="#1d4ed8">11.08</text>
+  <text x="381" y="338" text-anchor="middle" font-size="11" fill="#334155">4x1</text>
+
+  <!-- 8x2: 8.10s (h=77.8, y=242.2) -->
+  <rect x="428" y="242" width="42" height="78" fill="#cbd5e1" rx="3"/>
+  <text x="449" y="236" text-anchor="middle" font-size="11" fill="#334155">8.10</text>
+  <text x="449" y="338" text-anchor="middle" font-size="11" fill="#334155">8x2</text>
+
+  <!-- 8x1: 6.99s (h=67.1, y=252.9) -->
+  <rect x="496" y="253" width="42" height="67" fill="#3b82f6" rx="3"/>
+  <text x="517" y="247" text-anchor="middle" font-size="11" fill="#1d4ed8">6.99</text>
+  <text x="517" y="338" text-anchor="middle" font-size="11" fill="#334155">8x1</text>
+
+  <!-- 16x1: 4.11s (h=39.5, y=280.5) -->
+  <rect x="564" y="281" width="42" height="39" fill="#3b82f6" rx="3"/>
+  <text x="585" y="275" text-anchor="middle" font-size="11" fill="#1d4ed8">4.11</text>
+  <text x="585" y="338" text-anchor="middle" font-size="11" fill="#334155">16x1</text>
+
+  <!-- 24x1: 3.08s (h=29.6, y=290.4) -->
+  <rect x="632" y="290" width="42" height="30" fill="#3b82f6" rx="3"/>
+  <text x="653" y="284" text-anchor="middle" font-size="11" fill="#1d4ed8">3.08</text>
+  <text x="653" y="338" text-anchor="middle" font-size="11" fill="#334155">24x1</text>
+
+  <!-- 32x1: 2.69s (TRUE OPTIMUM, h=25.8, y=294.2) -->
+  <rect x="700" y="294" width="42" height="26" fill="#059669" rx="3"/>
+  <text x="721" y="288" text-anchor="middle" font-size="11" font-weight="700" fill="#047857">2.69*</text>
+  <text x="721" y="338" text-anchor="middle" font-size="11" font-weight="700" fill="#047857">32x1</text>
+
+  <!-- Axes -->
+  <line x1="70" y1="80" x2="70" y2="320" stroke="#334155" stroke-width="1.5"/>
+  <line x1="70" y1="320" x2="780" y2="320" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Legend -->
+  <g font-size="11" fill="#334155">
+    <rect x="120" y="362" width="12" height="12" fill="#94a3b8" rx="2"/>
+    <text x="138" y="372">Hybrid MPI x OMP</text>
+    <rect x="258" y="362" width="12" height="12" fill="#f59e0b" rx="2"/>
+    <text x="276" y="372">Old baseline (4x4)</text>
+    <rect x="398" y="362" width="12" height="12" fill="#3b82f6" rx="2"/>
+    <text x="416" y="372">Pure MPI (OMP=1)</text>
+    <rect x="538" y="362" width="12" height="12" fill="#059669" rx="2"/>
+    <text x="556" y="372">*True CPU Optimum (32x1)</text>
+  </g>
+</svg>

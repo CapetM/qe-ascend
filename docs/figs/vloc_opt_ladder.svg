@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 370" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif">
+  <rect width="820" height="370" fill="#ffffff" rx="10"/>
+  <rect x="1" y="1" width="818" height="368" fill="none" stroke="#e2e8f0" rx="10"/>
+
+  <!-- Title -->
+  <text x="410" y="34" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">16-Atom vloc_psi Steady-State Optimization Ladder (Ascend 910C Dual-Die)</text>
+  <text x="410" y="54" text-anchor="middle" font-size="12" fill="#64748b">bench_c_super16.in (m=144, grid=45x45x60) — ACL ops 46 -> 11, HBM traffic ~7.3 -> ~2.1 GB/call</text>
+
+  <!-- Left panel: Latency breakdown (0 to 18 ms, y=290 down to y=90 -> 11.11 px/ms) -->
+  <g stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3">
+    <line x1="70" y1="290" x2="540" y2="290"/>
+    <line x1="70" y1="234" x2="540" y2="234"/>
+    <line x1="70" y1="179" x2="540" y2="179"/>
+    <line x1="70" y1="123" x2="540" y2="123"/>
+  </g>
+  <g font-size="11" fill="#475569" text-anchor="end">
+    <text x="62" y="294">0</text>
+    <text x="62" y="238">5 ms</text>
+    <text x="62" y="183">10 ms</text>
+    <text x="62" y="127">15 ms</text>
+  </g>
+
+  <!-- Stage 1: Dual-die + v_r cache (46 ops): dev=7.82, pcie=3.42, copy=4.48 -> tot=15.72 -->
+  <g transform="translate(105,0)">
+    <rect x="0" y="203" width="66" height="87" fill="#2563eb"/>
+    <rect x="0" y="165" width="66" height="38" fill="#0ea5e9"/>
+    <rect x="0" y="115" width="66" height="50" fill="#f59e0b" rx="2"/>
+    <text x="33" y="108" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">15.7 ms</text>
+    <text x="33" y="308" text-anchor="middle" font-size="11" fill="#334155">v_r Cache</text>
+    <text x="33" y="322" text-anchor="middle" font-size="10" fill="#64748b">(46 ops)</text>
+  </g>
+
+  <!-- Stage 2: + SAVE buffer (46 ops): dev=8.13, pcie=3.42, copy=3.60 -> tot=15.15 -->
+  <g transform="translate(215,0)">
+    <rect x="0" y="200" width="66" height="90" fill="#2563eb"/>
+    <rect x="0" y="162" width="66" height="38" fill="#0ea5e9"/>
+    <rect x="0" y="122" width="66" height="40" fill="#f59e0b" rx="2"/>
+    <text x="33" y="115" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">15.2 ms</text>
+    <text x="33" y="308" text-anchor="middle" font-size="11" fill="#334155">+ SAVE Buf</text>
+    <text x="33" y="322" text-anchor="middle" font-size="10" fill="#64748b">(46 ops)</text>
+  </g>
+
+  <!-- Stage 3: + Sparse zero-staging (46 ops): dev=8.00, pcie=3.42, copy=0.98 -> tot=12.40 -->
+  <g transform="translate(325,0)">
+    <rect x="0" y="201" width="66" height="89" fill="#2563eb"/>
+    <rect x="0" y="163" width="66" height="38" fill="#0ea5e9"/>
+    <rect x="0" y="152" width="66" height="11" fill="#f59e0b" rx="2"/>
+    <text x="33" y="145" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">12.4 ms</text>
+    <text x="33" y="308" text-anchor="middle" font-size="11" fill="#334155">+ Sparse OMP</text>
+    <text x="33" y="322" text-anchor="middle" font-size="10" fill="#64748b">(46 ops)</text>
+  </g>
+
+  <!-- Stage 4: + 11-op 5D fused: dev=4.46, pcie=3.42, copy=0.97 -> tot=8.85 -->
+  <g transform="translate(435,0)">
+    <rect x="0" y="240" width="66" height="50" fill="#059669"/>
+    <rect x="0" y="202" width="66" height="38" fill="#0ea5e9"/>
+    <rect x="0" y="191" width="66" height="11" fill="#f59e0b" rx="2"/>
+    <text x="33" y="184" text-anchor="middle" font-size="11" font-weight="700" fill="#047857">8.85 ms</text>
+    <text x="33" y="308" text-anchor="middle" font-size="11" font-weight="700" fill="#047857">+ 5D Fused</text>
+    <text x="33" y="322" text-anchor="middle" font-size="10" font-weight="600" fill="#047857">(11 ops)</text>
+  </g>
+
+  <line x1="70" y1="90" x2="70" y2="290" stroke="#334155" stroke-width="1.5"/>
+  <line x1="70" y1="290" x2="540" y2="290" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Right summary card -->
+  <rect x="572" y="96" width="218" height="196" fill="#f8fafc" stroke="#e2e8f0" rx="8"/>
+  <text x="681" y="122" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Final Stage Gains</text>
+  <line x1="592" y1="132" x2="770" y2="132" stroke="#e2e8f0"/>
+  <g font-size="12" fill="#334155">
+    <text x="594" y="156">ACL ops / call:</text>
+    <text x="768" y="156" text-anchor="end" font-weight="700" fill="#059669">46 -> 11 (-76%)</text>
+    <text x="594" y="182">HBM traffic:</text>
+    <text x="768" y="182" text-anchor="end" font-weight="700" fill="#059669">7.3 -> 2.1 GB</text>
+    <text x="594" y="208">Pure NPU time:</text>
+    <text x="768" y="208" text-anchor="end" font-weight="700" fill="#2563eb">1.95x faster</text>
+    <text x="594" y="234">Host pack/unpack:</text>
+    <text x="768" y="234" text-anchor="end" font-weight="700" fill="#b45309">4.5x faster</text>
+    <text x="594" y="260">End-to-end call:</text>
+    <text x="768" y="260" text-anchor="end" font-weight="700" fill="#047857">1.88x faster</text>
+  </g>
+  <text x="681" y="282" text-anchor="middle" font-size="10" fill="#64748b">PWSCF wall: 5.35s -> 4.55s</text>
+
+  <!-- Legend -->
+  <g font-size="11" fill="#334155">
+    <rect x="130" y="340" width="12" height="12" fill="#2563eb" rx="2"/>
+    <text x="148" y="350">NPU Device (avg_dev_ms)</text>
+    <rect x="308" y="340" width="12" height="12" fill="#0ea5e9" rx="2"/>
+    <text x="326" y="350">PCIe H2D+D2H (~3.42 ms)</text>
+    <rect x="490" y="340" width="12" height="12" fill="#f59e0b" rx="2"/>
+    <text x="508" y="350">Host pack/unpack</text>
+    <rect x="630" y="340" width="12" height="12" fill="#059669" rx="2"/>
+    <text x="648" y="350">Fused 11-op NPU</text>
+  </g>
+</svg>

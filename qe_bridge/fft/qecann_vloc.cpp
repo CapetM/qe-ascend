@@ -530,43 +530,55 @@ int qecann_sum_band_3d(
 
     int64_t B = m, D1 = nr3, D2 = nr2, D3 = nr1;
     size_t n3d = static_cast<size_t>(D1) * D2 * D3;
-    size_t elems = static_cast<size_t>(B) * n3d;
-    size_t bytes = elems * sizeof(float);
+    size_t rowsPerBand = static_cast<size_t>(D1) * D2;
+    size_t blkPerBand = 2 * n3d;
+    size_t blkElems = static_cast<size_t>(B) * blkPerBand;
+    size_t blkBytes = blkElems * sizeof(float);
 
     if (g_vloc.ensureDims(D1, D2, D3) != 0) return -2;
-    if (g_vloc.ensureBufs(elems, n3d) != 0) return -2;
+    if (g_vloc.ensureBlkBufs(blkElems, n3d) != 0) return -2;
 
-    std::memcpy(g_vloc.hInRe, in_re, bytes);
-    std::memcpy(g_vloc.hInIm, in_im, bytes);
+    // Pack separate in_re/in_im [B, D1, D2, D3] -> fused [B, D1, D2, 2, D3]
+    const size_t d3s = static_cast<size_t>(D3);
+    const size_t rowBytes = d3s * sizeof(float);
+    #pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < B; ++b) {
+        const float *re = in_re + static_cast<size_t>(b) * n3d;
+        const float *im = in_im + static_cast<size_t>(b) * n3d;
+        float *blk = g_vloc.hBlkIn + static_cast<size_t>(b) * blkPerBand;
+        for (size_t r = 0; r < rowsPerBand; ++r) {
+            std::memcpy(blk + r * 2 * d3s, re + r * d3s, rowBytes);
+            std::memcpy(blk + r * 2 * d3s + d3s, im + r * d3s, rowBytes);
+        }
+    }
 
-    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dARe, bytes, g_vloc.hInRe, bytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
-    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dAIm, bytes, g_vloc.hInIm, bytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dBlkA, blkBytes, g_vloc.hBlkIn, blkBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
 
-    // invFFT3D: D3 -> D2 -> D1
-    if (g_vloc.dftAxis(g_vloc.dARe, g_vloc.dAIm, g_vloc.w3ir, g_vloc.w3ii, g_vloc.dBRe, g_vloc.dBIm, B * D1 * D2, D3)) return -5;
-    if (g_vloc.perm(g_vloc.dBRe, g_vloc.dARe, B, D1, D2, D3, 0, 1, 3, 2) ||
-        g_vloc.perm(g_vloc.dBIm, g_vloc.dAIm, B, D1, D2, D3, 0, 1, 3, 2)) return -5;
-    if (g_vloc.dftAxis(g_vloc.dARe, g_vloc.dAIm, g_vloc.w2ir, g_vloc.w2ii, g_vloc.dBRe, g_vloc.dBIm, B * D1 * D3, D2)) return -5;
-    if (g_vloc.perm(g_vloc.dBRe, g_vloc.dARe, B, D1, D3, D2, 0, 2, 3, 1) ||
-        g_vloc.perm(g_vloc.dBIm, g_vloc.dAIm, B, D1, D3, D2, 0, 2, 3, 1)) return -5;
-    if (g_vloc.dftAxis(g_vloc.dARe, g_vloc.dAIm, g_vloc.w1ir, g_vloc.w1ii, g_vloc.dBRe, g_vloc.dBIm, B * D3 * D2, D1)) return -5;
-    // Permute back to [B, D1, D2, D3] == Fortran (nr1, nr2, nr3, m)
-    if (g_vloc.perm(g_vloc.dBRe, g_vloc.dARe, B, D3, D2, D1, 0, 3, 2, 1) ||
-        g_vloc.perm(g_vloc.dBIm, g_vloc.dAIm, B, D3, D2, D1, 0, 3, 2, 1)) return -5;
+    // 6-op fused 5D block-aclnnMm invFFT3D: D3 -> D2 -> D1 -> restore [B, D1, D2, 2, D3]
+    if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w3ib, g_vloc.dBlkB, B * D1 * D2, 2 * D3, 2 * D3)) return -5;
+    if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D1, D2, 2, D3, 0, 1, 4, 3, 2)) return -5;
+    if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w2ib, g_vloc.dBlkB, B * D1 * D3, 2 * D2, 2 * D2)) return -5;
+    if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D1, D3, 2, D2, 0, 2, 4, 3, 1)) return -5;
+    if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w1ib, g_vloc.dBlkB, B * D3 * D2, 2 * D1, 2 * D1)) return -5;
+    if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D3, D2, 2, D1, 0, 4, 2, 3, 1)) return -5;
 
-    CHECK_ACL(aclrtMemcpyAsync(g_vloc.hOutRe, bytes, g_vloc.dARe, bytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
-    CHECK_ACL(aclrtMemcpyAsync(g_vloc.hOutIm, bytes, g_vloc.dAIm, bytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
+    CHECK_ACL(aclrtMemcpyAsync(g_vloc.hBlkOut, blkBytes, g_vloc.dBlkA, blkBytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
     CHECK_ACL(aclrtSynchronizeStream(g_vloc.stream));
 
     for (int64_t b = 0; b < B; ++b) {
         double w = wg[b];
         if (w == 0.0) continue;
-        const float *re = g_vloc.hOutRe + static_cast<size_t>(b) * n3d;
-        const float *im = g_vloc.hOutIm + static_cast<size_t>(b) * n3d;
-        for (size_t i = 0; i < n3d; ++i) {
-            double xr = static_cast<double>(re[i]);
-            double xi = static_cast<double>(im[i]);
-            rho_r[i] += w * (xr * xr + xi * xi);
+        const float *oblk = g_vloc.hBlkOut + static_cast<size_t>(b) * blkPerBand;
+        #pragma omp parallel for schedule(static)
+        for (size_t r = 0; r < rowsPerBand; ++r) {
+            const float *re = oblk + r * 2 * d3s;
+            const float *im = re + d3s;
+            double *dst = rho_r + r * d3s;
+            for (size_t c = 0; c < d3s; ++c) {
+                double xr = static_cast<double>(re[c]);
+                double xi = static_cast<double>(im[c]);
+                dst[c] += w * (xr * xr + xi * xi);
+            }
         }
     }
     return 0;
