@@ -1,89 +1,175 @@
 # qe-ascend
 
-**Quantum ESPRESSO 7.3.1 (`pw.x`) plane-wave DFT electronic-structure offload to Ascend 910C Cube Cores.**
+**Accelerating Quantum ESPRESSO 7.3.1 (`pw.x`) Plane-Wave DFT on Huawei Ascend 910C**
 
-[中文 README](README.MD) | [License: MIT](LICENSE)
+[中文 README](README.MD) | [License: MIT](LICENSE) | **QE `7.3.1`** · **CANN `9.0.0`** · **Ascend 910C (`dav-2201`)**
 
-> This repository provides an experimental Ascend CANN offload library (`libqecann_vloc.so` + custom AscendC `libqecann_scatter.so`) and minimal patch scripts for Quantum ESPRESSO `7.3.1`. Five hot kernels—`vloc_psi_k`, `sum_band_k`, `calbec_k`, `add_vuspsi_k`, and Davidson `cegterg` `ZGEMM`—are offloaded onto dual-die **Ascend 910C (`Ascend910_9362` / `dav-2201`)** Cube Cores via 5D fused block-matrix multiplication (`aclnnMm`) and a custom 40-core AscendC fused zero-fill + UB row-buffered MTE3 G-space scatter kernel, reducing CPU `fftw` calls to **`0`**.
+`qe-ascend` is a lightweight, non-intrusive Ascend CANN offload library (`libqecann_vloc.so` + custom AscendC `libqecann_scatter.so`) for Quantum ESPRESSO `7.3.1`. With three minimal Python patch scripts, it offloads the five hottest kernels of `pw.x` onto **Ascend 910C Cube Cores and Vector Cores**—without altering QE's physical algorithms—reducing CPU `fftw` calls to **`0`**.
 
 ---
 
-## Key Results (Fair Baseline)
+## Highlights
 
-All benchmarks compare the patched `pw.x` on **1× Ascend 910C (dual-die, 2×64 GiB HBM)** against an unpatched **`pw_cpu.x` (FFTW3)** on the same **40-core single-socket ARM host** (`CANN 9.0.0`, `QE 7.3.1`).
+- **Real End-to-End Speedup (Fair Baseline):** On a 128-atom graphite supercell, full `PWSCF` wall time (including cold start) reaches **`2.80×`** (`61.32s vs 171.56s`) over the **optimal 40-core pure-MPI CPU baseline (`32×1`)**, with **`3.45×`** in `electrons`, **`4.12×`** in `c_bands`, and **`-52%`** Host CPU time.
+- **Scientific Accuracy Across Physics Regimes:** Validated on insulators/semimetals, **ultrasoft pseudopotential (USPP) heavy metals (Au32)**, and **spin-polarized ferromagnets (Fe16, `nspin=2`)**. Total energy matches within **`-2.28` to `-6.0 µeV/atom`**, per-atom forces within **`4.2×10⁻⁷` to `4.5×10⁻⁶ Ry/bohr`**, with exact Fermi level and magnetization parity.
+- **Custom 40-Core AscendC Fused Scatter:** `qecann_scatter.asc` fuses 40-core `64 KB` UB burst zero-fill with UB row-buffered MTE3 scatter into a single kernel, bypassing both `aclnnScatter` (`~250 ms`) and `aclrtMemsetAsync` (`16.2 ms`) to hit **`5.12 ms` total** (incl. compact H2D, `max_err = 0.0`).
+- **Safe Fallback & Zero MPI Hang Risk:** Built-in guards for non-collinear `nspin=4`, atomic multi-tile commit, and automatic CPU fallback on any unsupported shape or runtime error.
 
-### 1. Physical Accuracy & Convergence Parity
-* **Energy difference (`4 / 16 / 32 / 64 / 128` atoms):** `-2.28` to `-6.0 µeV/atom` (128-atom 5-kernel + AscendC fused scatter + device `|ψ|²` reduction + `aclnnIndexSelect` compact gather: **`-2.28 µeV/atom`**, bitwise identical to host scatter), `fftw` calls = **`0`**.
-* **Per-atom forces (16-atom 5-step BFGS `relax`, 240 components):** **`max_{i,α} |F_NPU - F_CPU| = 4.20e-07 Ry/bohr`** (below QE's 6-decimal printing resolution floor of `5e-7`).
-* **Stress & pressure:** `|Δσ| < 1e-8 Ry/bohr³`, `|ΔP| < 0.01 kbar`.
-* **USPP Metal & Spin-Polarized Magnet:** 32-atom FCC Au USPP metal (`mv` smearing, dual-grid, multi-k) converges in exact 11-iter parity with **`-3.50 µeV/atom`**, **`dEf = +0.0000 meV`**, **`max|ΔF| = 4.52e-6 Ry/bohr`** (all 96 components); 16-atom ferromagnetic BCC Fe (`nspin=2`) matches **`+3.08 µeV/atom`** and exact magnetization **`26.11 / 27.16 μB`** over 100 SCF steps.
+---
 
-### 2. True 40-Core Pure-MPI CPU Baseline & 32-Atom Crossover
-A full CPU thread sweep revealed severe OpenMP contention in `pw_cpu.x`: **pure MPI (`OMP=1`)** is dramatically faster than hybrid runs (`4×10 = 173.02s` → `4×4 = 14.97s` → **`32×1 = 2.69s`** on 16 atoms).
+## How It Works
 
-![40-Core CPU Thread Sweep](docs/figs/cpu_thread_sweep.svg)
+```mermaid
+flowchart LR
+    QE["Quantum ESPRESSO 7.3.1 (pw.x)"] --> P1["vloc_psi_k / sum_band_k"]
+    QE --> P2["calbec_k / add_vuspsi_k / cegterg"]
+    P1 --> S["Custom 40-Core AscendC Fused Zero + UB Row Scatter\n(libqecann_scatter.so, 60x compact H2D)"]
+    S --> C1["5D Block-MatMul 3D FFT\n(Cube Core aclnnMm, 46 -> 11 ops)"]
+    C1 --> G["aclnnIndexSelect Compact Gather\n/ Device |psi|^2 Reduction (60x compact D2H)"]
+    P2 --> C2["128-bit vkb Hash Cache + Split-Real ZGEMM\n(USPP-Scoped Adaptive Mixed Precision)"]
+    G --> OUT["Write Back to Fortran\n(Safe Automatic CPU Fallback)"]
+    C2 --> OUT
+```
 
-| System | CPU `32×1` *(True Optimum)* | **910C Dual-Die (`4×4`, `OB=8`)** | Speedup vs. `32×1` |
-| --- | ---: | ---: | ---: |
-| **16 atoms (`bench_c_s16_fs.in`)** `PWSCF` | **`2.69s`** | `4.79s` *(incl. `~1.5s` cold start)* | `0.56×` *(equal-rank `4×1=11.08s` → `2.31×`)* |
-| **32 atoms (`bench_c_super32.in`)** `PWSCF` / `electrons` | `9.34s` / `8.06s` | **`8.40s` / `5.63s`** | **`1.11×` / `1.43×`** |
-| **64 atoms (`bench_c_super64.in`, 5-kernel)** `PWSCF` / `electrons` / `c_bands` | `24.85s` / `21.66s` / `18.03s` | **`19.66s` / `14.54s` / `8.94s`** | **`1.26×` / `1.49×` / `2.02×`** |
-| **128 atoms (`bench_c_super128.in`, 5-kernel + AscendC scatter, 11 iters)** `PWSCF` *(incl. cold start)* | `171.56s` | **`61.32s`** | **`2.80×`** *(Host CPU `-52%`)* |
-| **128 atoms (5-kernel + AscendC scatter, 11 iters)** `electrons` / `c_bands` | `153.84s` / `136.55s` | **`44.64s` / `33.15s`** | **`3.45×` / `4.12×`** *(exact 11-iter parity)* |
-| **128 atoms** `vloc_psi` / `sum_band` / `calbec` / `add_vuspsi` | `48.45s` / `12.77s` / `12.65s` / `12.39s` | **`12.58s` / `3.54s` / `2.24s` / `2.89s`** | **`3.85×` / `3.61×` / `5.65×` / `4.29×`** |
-| **32-atom FCC Au USPP Metal (`bench_au_uspp_metal32.in`, 11 iters)** `PWSCF` / `electrons` / `c_bands` | `53.24s` / `44.96s` / `40.38s` | **`42.36s` / `25.65s` / `20.32s`** | **`1.26×` / `1.75×` / `1.99×`** (`vloc_psi 2.48×`, `sum_band 1.24×`) |
-| **16-atom BCC Fe Magnet (`bench_fe_spin16.in`, `nspin=2`, 100 iters)** `PWSCF` / `vloc_psi` | `257.45s` / `88.17s` | **`245.55s` / `51.13s`** | **`1.05×` / `1.72×`** (`M_tot = 26.11 vs 26.11 μB`) |
+1. **3D FFT on Cube Cores (`46 → 11` ops):** Packs 3D complex DFT into 5D `[B, D1, D2, 2, D3]` block `aclnnMm` calls (folding the imaginary-part minus sign into `W_blk`), cutting `vloc_psi` from 46 to **11 ACL ops**, `sum_band` from 24 to **6 ops**, and HBM traffic by `3.5×`.
+2. **Bidirectional `60×` Compact G-Space Transfer:** Input H2D sends only active G-vectors (`23.6 MB` vs `1.42 GB`) and scatters on-device via our custom 40-core AscendC kernel; output D2H uses `aclnnIndexSelect` in `vloc_psi` and on-device `|ψ|²` weighted reduction in `sum_band` (`8.8 MB` vs `1.42 GB`).
+3. **USPP-Scoped Adaptive Mixed-Precision Davidson:** Keeps only the 2 USPP `spsi`/`sc` overlap sites in FP64 and gates `cegterg` offload on `ethr >= 1e-10` when `uspp = .TRUE.`, achieving exact 11-iteration parity on Au32 with zero overhead on norm-conserving (NC) systems.
 
-* **Custom AscendC 40-Core Fused Zero-Fill + UB Row-Buffered MTE3 Scatter (`qecann_scatter.asc`, default `QECANN_COMPACT=3`):** Eliminates both the `1.42 GB` full-grid H2D (`~45–55 ms` with host scatter) and `aclrtMemsetAsync`'s `16.204 ms` SDMA bottleneck (`~87 GB/s`) by fusing 40-core `64 KB` UB `DataCopy` zero-fill (`+0.858 ms`, `~1.65 TB/s` HBM write bandwidth) with UB row-buffered MTE3 scatter (`3.859 ms`) into a single **`4.717 ms`** kernel (**`5.117 ms`** total incl. `23.6 MB` compact H2D, `max_err = 0.0e+00`, **`~50×`** faster than `aclnnScatter` at `QECANN_COMPACT=2`). Cuts `sum_band` by `-23.4%` (`4.62s → 3.54s`), drops Host CPU time by `-52%` (`419s → 201s`), and delivers bitwise-identical `-1468.58780498 Ry` (`-2.28 µeV/atom`).
-* **Adaptive Mixed-Precision Davidson (USPP-scoped, zero NC regression):** Testing Au32 USPP metal exposed two real FP32 boundaries in `cegterg` (`sc` overlap Cholesky indefiniteness and residual cancellation below `ethr < 1e-10`). Keeping only the 2 USPP `spsi`+`sc` sites in FP64 and gating `cegterg` offload on `ethr >= 1e-10` (`QECANN_CEGTERG_MIN_ETHR`) for `uspp = .TRUE.` achieves exact 11-iter convergence parity, `max|ΔF| = 4.52e-6 Ry/bohr` across all 96 force components, and `1.99×` `c_bands` speedup on Au32, while keeping NC systems at full 910C speed.
-* **64-atom accuracy (`-734.29249061 vs -734.29247304 Ry`, 9 SCF iters):** **`-3.74 µeV/atom`** (isolated `calbec + add_vuspsi` FP32 error is `+2.1e-7 Ry = 0.045 µeV/atom`).
-* **Roofline verification (`bench_ct_120.cpp`):** single-die dense `N=120` runs in **`1.355 ms` (`49.6 TFLOPS` FP32)**, outperforming pure-ACL 2D Cooley-Tukey (`32.4–36.1 ms`) by `24×` due to HBM permute traffic.
+---
+
+## Headline Benchmarks
+
+> **Testbed & Fair Baseline:** All benchmarks compare patched `pw.x` on **1× Ascend 910C (dual-die, 2×64 GiB HBM, CANN `9.0.0`)** against unpatched **`pw_cpu.x` (FFTW3)** on the same **40-core single-socket ARM host (240 GiB RAM)** running its **true pure-MPI optimum (`32×1`)** found by a full thread sweep.
+
+| System | Grid & Physics | CPU `32×1` *(Optimum)* | **910C Dual-Die (`4×4`)** | **End-to-End Speedup** | **Key Kernel Speedups** | **Accuracy (Energy / Force / Mag)** |
+| :--- | :--- | ---: | ---: | ---: | :--- | :--- |
+| **16-atom Graphite** (`bench_c_s16_fs.in`) | `45×45×60`, Force+Stress | `2.69 s` | `4.79 s` *(incl. cold start)* | `0.56×` *(equal-rank `2.31×`)* | `vloc_psi` steady `8.72 ms` | `-5.9 µeV/atom`, `max\|ΔF\| = 4.2e-7` |
+| **32-atom Graphite** (`bench_c_super32.in`) | `45×45×120`, NC | `9.34 s` | **`6.67 s`** | **`1.40×`** | `DataCopyPad` unaligned rows bitwise exact | `-4.6 µeV/atom` *(crossover)* |
+| **64-atom Graphite** (`bench_c_super64.in`) | `96×96×60`, NC | `24.85 s` | **`19.66 s`** | **`1.26×`** | `electrons 1.49×`, `c_bands 2.02×` | `-3.74 µeV/atom` (9-iter parity) |
+| **128-atom Graphite** (`bench_c_super128.in`) | `96×96×120`, 512 e⁻ | `171.56 s` | **`61.32 s`** | **`2.80×`** | `electrons 3.45×`, `c_bands 4.12×`, `sum_band 3.61×` | **`-2.28 µeV/atom`** (11-iter parity) |
+| **32-atom FCC Au** (`bench_au_uspp_metal32.in`) | **USPP Metal** + MV smearing | `53.24 s` | **`42.36 s`** | **`1.26×`** | `electrons 1.75×`, `c_bands 1.99×`, `vloc_psi 2.48×` | `-3.50 µeV/atom`, `dEf = 0.0 meV`, `max\|ΔF\| = 4.52e-6` |
+| **16-atom BCC Fe** (`bench_fe_spin16.in`) | **`nspin=2` Magnet**, 100 iters | `257.45 s` | **`245.55 s`** | **`1.05×`** | `vloc_psi 1.72×` (~7,000 calls, zero drift) | `+3.08 µeV/atom`, `26.11 / 27.16 μB` exact |
 
 ![32-Atom Crossover & Hotspot Migration](docs/figs/scaling_hotspot.svg)
-
-### 3. Operator Fusion Ladder (`46 → 11` ACL ops)
-Packing 3D complex DFT into 5D `[B, D1, D2, 2, D3]` block `aclnnMm` calls (folding the imaginary-part minus sign into `W_blk`) cuts `vloc_psi` from **46 → 11 ACL ops** (`sum_band`: **24 → 6 ops**) and HBM traffic from `~7.3 → ~2.1 GB/call`. OpenMP zero-staging `qecann_vloc_psi_3d_sparse` removes all 5 Fortran staging arrays (`pack/unpack` **`4.5×`** faster).
-
-![16-Atom vloc_psi Optimization Ladder](docs/figs/vloc_opt_ladder.svg)
 
 ---
 
 ## Quick Start
 
-### 1. Build `libqecann_vloc.so`
-```bash
-cd qe_bridge/fft && cmake -B build && cmake --build build -j
-```
+### 1. Prerequisites
+- Ascend 910C (`Ascend910_9362` / `dav-2201`) with CANN `9.0.0` (`source set_env.sh`)
+- `cmake >= 3.16`, `g++` (`-fopenmp`), `bisheng` (bundled with CANN), `gfortran`, `OpenMPI`, `FFTW3`, `OpenBLAS`
+- Quantum ESPRESSO `7.3.1` source tree and pseudopotentials under `q-e/pseudo/` (`C.UPF`, `Au.pz-rrkjus_aewfc.UPF`, `Fe.pz-n-nc.UPF`)
 
-### 2. Patch Quantum ESPRESSO `7.3.1` and Link `pw.x`
-All three patch scripts accept the QE root path via CLI argument or `$QE_ROOT`:
+### 2. Build the Offload Libraries
+```bash
+cd qe_bridge/fft
+cmake -S . -B build && cmake --build build -j
+```
+> If `bisheng` is unavailable, CMake emits a warning and skips `libqecann_scatter.so`; runtime automatically falls back to `QECANN_COMPACT=1`.
+
+### 3. Patch QE 7.3.1 & Build `pw.x`
+> To keep a fair CPU baseline, build and save an unpatched binary first: `cd /path/to/q-e && make pw -j32 && cp bin/pw.x bin/pw_cpu.x`.
+
 ```bash
 python3 qe_bridge/fft/patch_qe_vloc_sparse.py /path/to/q-e
 python3 qe_bridge/fft/patch_qe_sumband.py /path/to/q-e
 python3 qe_bridge/fft/patch_qe_zgemm.py /path/to/q-e
-# Append to q-e/make.inc LIBS:
-# -L/path/to/qe_bridge/fft/build -lqecann_vloc -Wl,-rpath,/path/to/qe_bridge/fft/build -fopenmp
+
+# Append to /path/to/q-e/make.inc LIBS:
+# -L/path/to/qe-ascend/qe_bridge/fft/build -lqecann_vloc -Wl,-rpath,/path/to/qe-ascend/qe_bridge/fft/build -fopenmp
+
 cd /path/to/q-e && make pw -j32
 ```
 
-### 3. Run Benchmarks
-Before patching QE, build an unpatched CPU baseline binary if you want side-by-side comparison (`cd /path/to/q-e && make pw -j32 && cp bin/pw.x bin/pw_cpu.x`). Place the required pseudopotentials (e.g., `C.UPF`) under `pseudo_dir='../../pseudo/'`, then copy the benchmark inputs into `q-e/test-suite/pw_vdw`:
+### 4. Run Benchmarks
 ```bash
 cd /path/to/q-e/test-suite/pw_vdw
 cp /path/to/qe-ascend/qe_bridge/benches/*.in .
 
 # Dual-die Ascend 910C (recommended: 2 ranks/die × OMP=4, OPENBLAS=8)
-OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=8 mpirun --bind-to none -np 4 ../../bin/pw.x -nk 4 -in bench_c_super128.in
+OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=8 \
+  mpirun --bind-to none -np 4 ../../bin/pw.x -nk 4 -in bench_c_super128.in
 
-# Fair pure-MPI CPU baseline (unpatched pw_cpu.x, 32×1 on 40-core host)
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ../../bin/pw_cpu.x -nk 4 -in bench_c_super128.in
+# Fair pure-MPI CPU baseline (32×1 optimum on 40-core host)
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  mpirun -np 32 ../../bin/pw_cpu.x -nk 4 -in bench_c_super128.in
 ```
 
 ---
 
-## Current Limitations & Roadmap
-1. **Multi-species catalysis slabs & long trajectories**: extend beyond verified Au32 USPP metal and Fe16 `nspin=2` to multi-species PAW/USPP catalysis slabs and `≥20`-step `relax` / AIMD.
-2. **Fused AscendC 2D Cooley-Tukey kernel** (on-chip UB transpose) for very large grids (`N ≥ 160`), avoiding the HBM permute overhead measured in `bench_ct_120.cpp`.
+## Runtime Configuration
+
+| Environment Variable | Default | Description |
+| :--- | :---: | :--- |
+| `QECANN_COMPACT` | `3` | G-space transfer mode: `0`=full-grid H2D/D2H, `1`=host scatter + device `aclnnIndexSelect` gather, `2`=`aclnnScatter` + gather (ablation), **`3`=40-core AscendC fused zero+scatter + device gather** |
+| `QECANN_MAX_BATCH` | `160` | Max bands per NPU tile on large grids (`n3d > 200,000`), preventing multi-GB pinned allocations during `wfcinit` |
+| `QECANN_CEGTERG_MIN_ETHR` | `1e-10` | Minimum `ethr` threshold for USPP `cegterg` `ZGEMM` offload (below this, falls back to FP64 refinement; NC always runs on 910C) |
+| `QECANN_ZGEMM` | `1` | Set to `0` to disable `calbec`/`add_vuspsi`/`cegterg` offload while keeping FFT offload active |
+| `QECANN_DEV_ID` | Auto | Explicit device ID override; defaults to local MPI rank (`OMPI`/`MPI`/`SLURM`/`PMI`) modulo device count |
+| `QECANN_VLOC_VERBOSE` | `0` | Set to `1` to log per-call `vloc_psi` timings |
+
+---
+
+## Detailed Benchmarks & Ablations
+
+<details>
+<summary><strong>1. 128-Atom Per-Kernel Breakdown (bench_c_super128.in, 11 SCF iters)</strong></summary>
+
+| Metric | CPU `32×1` | 910C 5-Kernel + AscendC Scatter (`4×4`, `OB=8`) | Speedup / Notes |
+| :--- | ---: | ---: | :--- |
+| `! total energy` | `-1468.58778355 Ry` | **`-1468.58780498 Ry`** | `-2.28 µeV/atom` (bitwise identical to host scatter) |
+| **`PWSCF`** WALL *(incl. cold start)* | `171.56 s` | **`61.32 s`** | **`2.80×`** (Host CPU time `419s → 201s`, `-52%`) |
+| **`electrons`** WALL | `153.84 s` | **`44.64 s`** | **`3.45×`** |
+| **`c_bands`** WALL | `136.55 s` | **`33.15 s`** | **`4.12×`** |
+| **`vloc_psi`** WALL | `48.45 s` *(67 calls)* | **`12.58 s`** *(70 calls)* | **`3.85×`** |
+| **`sum_band`** WALL | `12.77 s` *(11 calls)* | **`3.54 s`** *(11 calls)* | **`3.61×`** (`-23.4%` vs `COMPACT=1` `4.62s`) |
+| **`calbec`** WALL | `12.65 s` *(67 calls)* | **`2.24 s`** *(best `1.92s`)* | **`5.65×`** (128-bit `vkb` hash `97.7%` hit rate) |
+| **`add_vuspsi`** WALL | `12.39 s` *(67 calls)* | **`2.89 s`** *(70 calls)* | **`4.29×`** |
+| **`cdiaghg`** WALL | `15.10 s` *(69 calls)* | **`6.63 s`** *(69 calls)* | **`2.28×`** |
+
+</details>
+
+<details>
+<summary><strong>2. G-Space Scatter Ablation & D3=45 DataCopyPad Verification</strong></summary>
+
+Microbenchmark on 128-atom batch shape (`B=160, 96×96×120 = 1.42 GB, n=18,400, 1,840 active rows`):
+
+| Method | Measured Latency | Speedup | Key Finding |
+| :--- | ---: | ---: | :--- |
+| `QECANN_COMPACT=2` (`aclnnScatter`) | `~200–250 ms` | `0.2×` | Severe Vector-Core scalar scatter bottleneck on `[160, 2.21M]` |
+| `QECANN_COMPACT=1` (Host scatter + 1.42 GB H2D) | `~45–55 ms` | `1.0×` | Bound by host zero-fill, random scatter, and PCIe bandwidth |
+| `aclrtMemsetAsync` (1.42 GB) + UB Row Scatter | `20.442 ms` | `2.4×` | `aclrtMemsetAsync` runs on SDMA at ~87 GB/s (`16.204 ms`); UB row scatter is only `3.859 ms` (vs `6.738 ms` direct GM scalar) |
+| **`QECANN_COMPACT=3` (40-Core Fused Zero + UB Row Scatter)** | **`5.117 ms`** | **`~10×`** | 40-core `64 KB` UB zero-fill adds only `+0.858 ms` (~1.65 TB/s HBM write); `4.717 ms` kernel + `0.378 ms` H2D, **`max_err = 0.0e+00`** on `0x3F`-filled buffer |
+
+- **Unaligned `DataCopyPad` Verification (`bench_c_super32.in`, `D3=45`, `2*D3=90`):** Bitwise-identical `-367.14616875 Ry` between `QECANN_COMPACT=1` (`6.73s`) and `QECANN_COMPACT=3` (`6.67s`), with `avg_copy_ms` dropping from `2.03–2.50 ms` to `1.10–1.55 ms`.
+
+</details>
+
+<details>
+<summary><strong>3. Operator Fusion Ladder, 40-Core CPU Thread Sweep & Roofline Notes</strong></summary>
+
+![16-Atom vloc_psi Optimization Ladder](docs/figs/vloc_opt_ladder.svg)
+
+![40-Core CPU Thread Sweep](docs/figs/cpu_thread_sweep.svg)
+
+- **CPU Thread Sweep (`bench_c_s16_fs.in`):** `4×10` (`173.02s`) → `4×4` (`14.97s`) → `8×1` (`6.99s`) → `16×1` (`4.11s`) → **`32×1` (`2.69s` optimum)** → `40×1` (`3.35s`).
+- **Cooley-Tukey Roofline (`bench_ct_120.cpp`):** Single-die dense `N=120` runs in **`1.355 ms` (`49.6 TFLOPS` FP32)**, outperforming pure-ACL 2D Cooley-Tukey (`32.4–36.1 ms`) by `24×` due to HBM permute overhead.
+- **16-atom 5-step BFGS `relax` (240 force components):** `max|ΔF| = 4.20e-07 Ry/bohr` (below QE's `5e-7` print floor), `|Δσ| < 1e-8 Ry/bohr³`, `|ΔP| < 0.01 kbar`.
+
+</details>
+
+---
+
+## Roadmap
+
+- [x] Five-kernel Cube Core offload (`vloc_psi`, `sum_band`, `calbec`, `add_vuspsi`, `cegterg ZGEMM`)
+- [x] USPP metal (Au32) adaptive mixed-precision Davidson & `nspin=2` ferromagnet (Fe16) validation
+- [x] Custom 40-core AscendC fused zero-fill + UB row-buffered MTE3 G-space scatter (`QECANN_COMPACT=3`) + `D3=45` `DataCopyPad` parity
+- [ ] Multi-species PAW/USPP catalysis slabs & long `relax` / AIMD trajectories (`≥20` steps)
+- [ ] On-chip UB fused AscendC 2D Cooley-Tukey FFT kernel for very large grids (`N ≥ 160`)
+- [ ] One-command `repro.sh` harness and standard `.patch` series
 
 ## License
-Code and patch scripts in this repository are released under the [MIT License](LICENSE). Upstream Quantum ESPRESSO `7.3.1` is distributed separately under GPLv2.
+
+Code, AscendC kernels, and patch scripts in this repository are released under the [MIT License](LICENSE). Upstream Quantum ESPRESSO `7.3.1` is distributed separately under GPLv2.
