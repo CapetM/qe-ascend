@@ -152,6 +152,13 @@ def patch_cegterg(qe_root: Path) -> None:
         src,
         flags=re.IGNORECASE,
     )
+    # Also reset g_ceg_ethr before any early RETURN inside cegterg so error exits cannot leak ethr
+    src = re.sub(
+        r"^(\s*)RETURN(\s*(?:!.*)?)$",
+        r"\1CALL qzeth(1.0d0)\n\1RETURN\2",
+        src,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
 
     proxy_sub = """
 !-----------------------------------------------------------------------

@@ -30,3 +30,4 @@ Thumbs.db
 
 # Upstream QE source tree (when cloned inside /mnt/workspace/qe_ascend)
 q-e/
+.repro_logs/

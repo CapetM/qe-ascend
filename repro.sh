@@ -17,7 +17,7 @@ FFT_DIR="${REPO_DIR}/qe_bridge/fft"
 BENCH_DIR="${REPO_DIR}/qe_bridge/benches"
 QE_ROOT="${QE_ROOT:-/mnt/workspace/qe_ascend/q-e}"
 RUN_DIR="${QE_ROOT}/test-suite/pw_vdw"
-LOG_DIR="${LOG_DIR:-/tmp/qe_ascend_repro}"
+LOG_DIR="${LOG_DIR:-${REPO_DIR}/.repro_logs}"
 
 NP_NPU="${NP_NPU:-4}"
 OMP_NPU="${OMP_NPU:-4}"
@@ -62,9 +62,6 @@ run_npu() {
 run_cpu() {
     local infile="$1"
     local outfile="$2"
-    if [[ ! -x "${QE_ROOT}/bin/pw_cpu.x" ]]; then
-        return 1
-    fi
     cp -f "${BENCH_DIR}/${infile}" "${RUN_DIR}/${infile}"
     (
         cd "${RUN_DIR}"
@@ -84,13 +81,14 @@ def parse(path):
     txt = open(path).read()
     e_all = [float(x) for x in re.findall(r'!\s+total energy\s+=\s+([-\d.]+)\s+Ry', txt)]
     pw = re.search(r'PWSCF\s*:\s*([\dhms. ]+?)\s+CPU\s+([\dhms. ]+?)\s+WALL', txt)
-    fftw = re.search(r'fftw\s*:\s*[\d.]+s\s+CPU\s+[\d.]+s\s+WALL\s*\(\s*(\d+)\s+calls\)', txt)
+    fftw = re.search(r'fftw\s*:\s*[\dhms. ]+?\s+CPU\s+[\dhms. ]+?\s+WALL\s*\(\s*(\d+)\s+calls\)', txt)
     scat = [int(x) for x in re.findall(r'asc_scat_calls=(\d+)', txt)]
     forces = [list(map(float, m)) for m in re.findall(r'atom\s+\d+\s+type\s+\d+\s+force\s*=\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)', txt)]
     return {
+        "done": pw is not None,
         "e_last": e_all[-1] if e_all else None,
         "e_count": len(e_all),
-        "wall": pw.group(2).strip() if pw else "N/A",
+        "wall": pw.group(2).strip() if pw else None,
         "fftw": int(fftw.group(1)) if fftw else 0,
         "scat_total": sum(scat),
         "forces": forces,
@@ -98,25 +96,37 @@ def parse(path):
 
 if mode == "smoke":
     c1, c3 = parse(sys.argv[2]), parse(sys.argv[3])
+    assert c1["done"] and c3["done"], "PWSCF did not complete cleanly"
+    assert c1["e_last"] is not None and c3["e_last"] is not None, "Missing total energy"
     print(f"[SMOKE] COMPACT=1: E={c1['e_last']:.8f} Ry, WALL={c1['wall']}, fftw={c1['fftw']}, asc_scat_calls={c1['scat_total']}")
     print(f"[SMOKE] COMPACT=3: E={c3['e_last']:.8f} Ry, WALL={c3['wall']}, fftw={c3['fftw']}, asc_scat_calls={c3['scat_total']}")
-    assert c1["e_last"] is not None and c3["e_last"] is not None, "Missing total energy"
     assert abs(c1["e_last"] - c3["e_last"]) == 0.0, f"D3=45 DataCopyPad mismatch: {c1['e_last']} vs {c3['e_last']}"
     assert c3["fftw"] == 0, f"Expected fftw=0, got {c3['fftw']}"
     assert c1["scat_total"] == 0 and c3["scat_total"] > 0, "Unexpected asc_scat_calls"
     print("[PASS] Smoke gate passed (D3=45 DataCopyPad bitwise exact, fftw=0, AscendC scatter active).")
 elif mode == "pair":
-    name, nat, npu_p, cpu_p = sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+    name, nat, expect_fftw0, expect_forces, npu_p, cpu_p = (
+        sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6], sys.argv[7]
+    )
     n = parse(npu_p)
+    assert n["done"] and n["e_last"] is not None, f"{name} NPU run did not complete cleanly"
     msg = f"[{name}] NPU: E={n['e_last']:.8f} Ry ({n['e_count']} steps), WALL={n['wall']}, fftw={n['fftw']}, asc_scat_calls={n['scat_total']}"
-    assert n["e_last"] is not None and n["fftw"] == 0, f"{name} failed NPU checks"
+    if expect_fftw0:
+        assert n["fftw"] == 0, f"{name} expected fftw=0, got {n['fftw']}"
+    assert n["scat_total"] > 0, f"{name} expected asc_scat_calls > 0"
     if cpu_p != "NONE":
         c = parse(cpu_p)
+        assert c["done"] and c["e_last"] is not None, f"{name} CPU run did not complete cleanly"
         de_uev = (n["e_last"] - c["e_last"]) * 13.605693122994 * 1e6 / nat
         msg += f" | CPU: WALL={c['wall']} | dE={de_uev:+.2f} uev/atom"
         assert abs(de_uev) < 15.0, f"{name} energy drift too high: {de_uev} uev/atom"
-        if n["forces"] and c["forces"] and len(n["forces"]) == len(c["forces"]):
-            df = max(abs(a - b) for r1, r2 in zip(n["forces"], c["forces"]) for a, b in zip(r1, r2))
+        if expect_forces:
+            assert len(n["forces"]) >= nat and len(c["forces"]) >= nat, (
+                f"{name} expected forces for {nat} atoms, parsed NPU={len(n['forces'])} CPU={len(c['forces'])}"
+            )
+            # Compare final-step forces (last `nat` lines) so multi-step relax compares end geometry
+            nf, cf = n["forces"][-nat:], c["forces"][-nat:]
+            df = max(abs(a - b) for r1, r2 in zip(nf, cf) for a, b in zip(r1, r2))
             msg += f" | max|dF|={df:.2e} Ry/bohr"
             assert df < 2.0e-5, f"{name} force drift too high: {df}"
     print(msg)
@@ -133,18 +143,26 @@ cmd_smoke() {
 
 cmd_full() {
     cmd_smoke
+    local has_cpu=0
+    if [[ -x "${QE_ROOT}/bin/pw_cpu.x" ]]; then
+        has_cpu=1
+    else
+        echo "[SKIP] CPU baseline ${QE_ROOT}/bin/pw_cpu.x not found (build an unpatched backup first: make pw && cp bin/pw.x bin/pw_cpu.x)."
+    fi
+    # Format: name:nat:expect_fftw0:expect_forces:infile
     for spec in \
-        "C128:128:bench_c_super128.in" \
-        "Au32_USPP:32:bench_au_uspp_metal32.in" \
-        "Rh16N_Slab_Relax:17:bench_rh_n_slab_relax.in"; do
-        IFS=":" read -r name nat infile <<< "${spec}"
+        "C128:128:1:0:bench_c_super128.in" \
+        "Au32_USPP:32:0:1:bench_au_uspp_metal32.in" \
+        "Rh16N_Slab_Relax:17:0:1:bench_rh_n_slab_relax.in"; do
+        IFS=":" read -r name nat exp_fftw0 exp_forces infile <<< "${spec}"
         echo "=== Running ${name} (${infile}) ==="
         run_npu "${infile}" "${LOG_DIR}/${name}_npu.out" "QECANN_COMPACT=3"
         cpu_log="NONE"
-        if run_cpu "${infile}" "${LOG_DIR}/${name}_cpu.out"; then
+        if [[ "${has_cpu}" -eq 1 ]]; then
+            run_cpu "${infile}" "${LOG_DIR}/${name}_cpu.out"
             cpu_log="${LOG_DIR}/${name}_cpu.out"
         fi
-        verify_outputs pair "${name}" "${nat}" "${LOG_DIR}/${name}_npu.out" "${cpu_log}"
+        verify_outputs pair "${name}" "${nat}" "${exp_fftw0}" "${exp_forces}" "${LOG_DIR}/${name}_npu.out" "${cpu_log}"
     done
 }
 

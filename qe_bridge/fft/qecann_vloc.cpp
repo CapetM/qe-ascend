@@ -1243,11 +1243,11 @@ int qecann_vloc_psi_3d_sparse(
     double *hpsi_interleaved)
 {
     if (m <= 0 || n <= 0 || nr1 <= 0 || nr2 <= 0 || nr3 <= 0) return 0;
-    // For USPP tight-SCF / late-BFGS steps (ethr < 1e-8, below FP32 epsilon 1.2e-7),
-    // fall back to exact CPU FP64 so FP32 residual noise cannot cause linear dependence
-    // in Davidson ZPOTRF. NC calculations always pass g_ceg_ethr = 1.0 and are unaffected.
+    // For USPP ultra-tight late-BFGS steps (ethr < 1e-11), fall back to exact CPU FP64
+    // so FP32 residual noise cannot cause linear dependence in Davidson ZPOTRF while
+    // keeping >95% of vloc_psi calls on 910C. NC always passes g_ceg_ethr = 1.0.
     const char *vEthrEnv = std::getenv("QECANN_VLOC_MIN_ETHR");
-    double vMinEthr = vEthrEnv ? std::atof(vEthrEnv) : 1.0e-8;
+    double vMinEthr = vEthrEnv ? std::atof(vEthrEnv) : 1.0e-11;
     if (vMinEthr > 0.0 && g_ceg_ethr < vMinEthr) return 1;
 
     // Cap per-call batch size on large grids so one-time wfcinit (e.g. m=576 on 96x96x60)
@@ -1693,7 +1693,7 @@ int qecann_add_vuspsi_k(
 {
     if (!zgemm_enabled() || m_i < 8 || nkb_i < 16 || n_i < 256) return 1;
     const char *avEthrEnv = std::getenv("QECANN_VLOC_MIN_ETHR");
-    double avMinEthr = avEthrEnv ? std::atof(avEthrEnv) : 1.0e-8;
+    double avMinEthr = avEthrEnv ? std::atof(avEthrEnv) : 1.0e-11;
     if (avMinEthr > 0.0 && g_ceg_ethr < avMinEthr) return 1;
     std::lock_guard<std::mutex> lk(g_vloc.mu);
     if (g_vloc.init() != 0) return 1;
