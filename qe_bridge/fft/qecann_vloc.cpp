@@ -292,15 +292,23 @@ struct VlocState {
         }
         uint32_t devCount = 1;
         if (aclrtGetDeviceCount(&devCount) != ACL_SUCCESS || devCount == 0) devCount = 1;
+        bool devSet = false;
         const char *devEnv = std::getenv("QECANN_DEV_ID");
         if (devEnv && devEnv[0] != '\0') {
-            devId = std::atoi(devEnv) % static_cast<int>(devCount);
-        } else {
+            char *endp = nullptr;
+            long v = std::strtol(devEnv, &endp, 10);
+            if (endp != devEnv && *endp == '\0' && v >= 0) {
+                devId = static_cast<int>(v % static_cast<long>(devCount));
+                devSet = true;
+            }
+        }
+        if (!devSet) {
             const char *lrankEnv = std::getenv("OMPI_COMM_WORLD_LOCAL_RANK");
             if (!lrankEnv) lrankEnv = std::getenv("MPI_LOCALRANKID");
             if (!lrankEnv) lrankEnv = std::getenv("SLURM_LOCALID");
             if (!lrankEnv) lrankEnv = std::getenv("PMI_LOCAL_RANK");
             int lrank = lrankEnv ? std::atoi(lrankEnv) : 0;
+            if (lrank < 0) lrank = 0;
             devId = lrank % static_cast<int>(devCount);
         }
         CHECK_ACL(aclrtSetDevice(devId));
@@ -662,22 +670,34 @@ struct AtExitReg { AtExitReg() { std::atexit(print_summary_atexit); } } g_atexit
 
 static VlocState::VkbHash hash_vkb_full(const double *vkb, int64_t lda, int64_t n, int64_t nkb)
 {
-    // SIMD-friendly deterministic full-buffer 128-bit hash across all n * nkb complex elements
-    std::vector<uint64_t> colH1(static_cast<size_t>(nkb), 0);
-    std::vector<uint64_t> colH2(static_cast<size_t>(nkb), 0);
+    // SIMD-friendly deterministic full-buffer 128-bit hash (called under g_vloc.mu)
+    static std::vector<uint64_t> colH1;
+    static std::vector<uint64_t> colH2;
+    if (colH1.size() < static_cast<size_t>(nkb)) {
+        colH1.resize(static_cast<size_t>(nkb));
+        colH2.resize(static_cast<size_t>(nkb));
+    }
     #pragma omp parallel for schedule(static)
     for (int64_t j = 0; j < nkb; ++j) {
-        const uint64_t *p = reinterpret_cast<const uint64_t *>(vkb + static_cast<size_t>(j * lda) * 2);
+        const char *bytes = reinterpret_cast<const char *>(vkb + static_cast<size_t>(j * lda) * 2);
         const int64_t words = 2 * n;
         uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
         uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0;
         int64_t w = 0;
         for (; w + 3 < words; w += 4) {
-            uint64_t v0 = p[w], v1 = p[w + 1], v2 = p[w + 2], v3 = p[w + 3];
+            uint64_t v0, v1, v2, v3;
+            std::memcpy(&v0, bytes + static_cast<size_t>(w) * 8, 8);
+            std::memcpy(&v1, bytes + static_cast<size_t>(w + 1) * 8, 8);
+            std::memcpy(&v2, bytes + static_cast<size_t>(w + 2) * 8, 8);
+            std::memcpy(&v3, bytes + static_cast<size_t>(w + 3) * 8, 8);
             s0 += v0; s1 += v1; s2 += v2; s3 += v3;
             x0 ^= v0; x1 ^= v1; x2 ^= v2; x3 ^= v3;
         }
-        for (; w < words; ++w) { s0 += p[w]; x0 ^= p[w]; }
+        for (; w < words; ++w) {
+            uint64_t v;
+            std::memcpy(&v, bytes + static_cast<size_t>(w) * 8, 8);
+            s0 += v; x0 ^= v;
+        }
         uint64_t h1 = (s0 * 0x9e3779b97f4a7c15ULL) ^ (s1 * 0xbf58476d1ce4e5b9ULL) ^
                       (s2 * 0x94d049bb133111ebULL) ^ (s3 * 0x2545f4914f6cdd1dULL);
         uint64_t h2 = (x0 * 0xbf58476d1ce4e5b9ULL) ^ (x1 * 0x94d049bb133111ebULL) ^
@@ -968,6 +988,15 @@ int qecann_sum_band_3d_sparse(
         }
     }
 
+    // Atomic multi-tile commit: stage into rhoDelta so a mid-tile failure never double-counts on CPU fallback
+    const bool multiTile = (active.size() > static_cast<size_t>(maxB));
+    static std::vector<double> rhoDelta;
+    double *rhoTarget = rho_r;
+    if (multiTile) {
+        rhoDelta.assign(n3d, 0.0);
+        rhoTarget = rhoDelta.data();
+    }
+
     for (size_t off = 0; off < active.size(); off += static_cast<size_t>(maxB)) {
         int64_t B = static_cast<int64_t>(std::min<size_t>(static_cast<size_t>(maxB), active.size() - off));
         size_t blkElems = static_cast<size_t>(B) * blkPerBand;
@@ -1031,11 +1060,15 @@ int qecann_sum_band_3d_sparse(
         for (size_t r = 0; r < rowsPerBand; ++r) {
             const float *re2 = g_vloc.hBlkOut + r * 2 * d3s;
             const float *im2 = re2 + d3s;
-            double *dst = rho_r + r * d3s;
+            double *dst = rhoTarget + r * d3s;
             for (size_t c = 0; c < d3s; ++c) {
                 dst[c] += static_cast<double>(re2[c]) + static_cast<double>(im2[c]);
             }
         }
+    }
+    if (multiTile) {
+        #pragma omp parallel for schedule(static)
+        for (size_t j = 0; j < n3d; ++j) rho_r[j] += rhoDelta[j];
     }
     return 0;
 }
@@ -1061,15 +1094,24 @@ int qecann_vloc_psi_3d_sparse(
     int32_t maxB = mbEnv ? std::atoi(mbEnv) : 160;
     size_t n3dCheck = static_cast<size_t>(nr1) * static_cast<size_t>(nr2) * static_cast<size_t>(nr3);
     if (maxB > 0 && n3dCheck > 200000 && m > maxB) {
+        // Atomic multi-tile commit: accumulate into hpsiDelta so a later tile failure never double-counts on CPU fallback
         const size_t stridePsi = static_cast<size_t>(lda) * 2;
+        std::vector<double> hpsiDelta(static_cast<size_t>(m) * stridePsi, 0.0);
         for (int32_t off = 0; off < m; off += maxB) {
             int32_t cnt = std::min(maxB, m - off);
             int rc = qecann_vloc_psi_3d_sparse(
                 lda, n, cnt, nr1, nr2, nr3, igk, nl,
                 psi_interleaved + static_cast<size_t>(off) * stridePsi,
                 v_r_dp,
-                hpsi_interleaved + static_cast<size_t>(off) * stridePsi);
+                hpsiDelta.data() + static_cast<size_t>(off) * stridePsi);
             if (rc != 0) return rc;
+        }
+        const size_t n2 = static_cast<size_t>(n) * 2;
+        #pragma omp parallel for schedule(static)
+        for (int32_t b = 0; b < m; ++b) {
+            double *dst = hpsi_interleaved + static_cast<size_t>(b) * stridePsi;
+            const double *src = hpsiDelta.data() + static_cast<size_t>(b) * stridePsi;
+            for (size_t k = 0; k < n2; ++k) dst[k] += src[k];
         }
         return 0;
     }

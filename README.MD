@@ -79,7 +79,7 @@
 | **`add_vuspsi`** WALL | `12.39s` *(67 calls)* | **`2.84s`** *(70 calls)* | **`4.36×`**（`vkb` 缓存命中 **`97.7%`**） |
 | **`cdiaghg`** WALL | `15.10s` *(69 calls)* | **`6.77s`** *(69 calls)* | **`2.23×`**（OpenBLAS `OB=8` 协同） |
 
-* **非对称紧凑传输消融（`QECANN_COMPACT`）**：`QECANN_COMPACT=2` 同时在设备端启用 `aclnnScatter` + `aclnnIndexSelect` 时，`aclnnScatter` 在 `[160, 2.21M]` 触发 Vector Core 标量散射瓶颈（单次 `~200–250 ms`，`vloc_psi` 退化至 `30.47s`、`sum_band` 退化至 `9.59s`）；改为默认 `QECANN_COMPACT=1`（Host OpenMP scatter + Device `aclnnIndexSelect` gather）后，设备侧仅增加 `~4–6 ms`，但将 `vloc_psi` D2H 传输压降 `60×`、`avg_tot_ms` 从 `123–150 ms` 降至 **`89.7–110.2 ms`**（`vloc_psi` `15.96s → 12.78s`）。
+* **非对称紧凑传输消融（`QECANN_COMPACT`）**：`QECANN_COMPACT=2` 同时在设备端启用 `aclnnScatter` + `aclnnIndexSelect` 时，`aclnnScatter` 在 `[160, 2.21M]` 触发 Vector Core 标量散射瓶颈（单次 `~200–250 ms`，`vloc_psi` 退化至 `30.47s`、`sum_band` 退化至 `9.59s`）；改为默认 `QECANN_COMPACT=1`（Host OpenMP scatter + Device `aclnnIndexSelect` gather）后，设备侧仅增加 `~4–6 ms`，但将 `vloc_psi` D2H 传输压降 `60×`、`avg_tot_ms` 从 `123–150 ms` 降至 **`89.7–110.2 ms`**（同 11 步 SCF 对照 `QECANN_COMPACT=0` 的 `vloc_psi` 由 `15.96s` 降至 **`12.78s`**）。
 
 ### 1.5 通用物理场景验证（USPP 重过渡金属 Au32 & 自旋极化铁磁金属 Fe16）
 
@@ -184,7 +184,7 @@ cd qe_bridge/fft && cmake -B build && cmake --build build -j
 ```
 
 ### 4.3 给 QE 7.3.1 打补丁并链接 `pw.x`
-三个补丁脚本均支持命令行传参或环境变量 `$QE_ROOT` 指定 QE 源码根目录（且内置非共线 `nspin=4` 防护与出错回退 CPU 路径，避免 MPI 挂死）：
+如需同时保留公平 CPU 基线，请先在未打补丁的 QE 源码树中编译并备份 `pw_cpu.x`（`cd /path/to/q-e && make pw -j32 && cp bin/pw.x bin/pw_cpu.x`）。三个补丁脚本均支持命令行传参或环境变量 `$QE_ROOT` 指定 QE 源码根目录（且内置非共线 `nspin=4` 防护与出错回退 CPU 路径，避免 MPI 挂死）：
 ```bash
 python3 qe_bridge/fft/patch_qe_vloc_sparse.py /path/to/q-e
 python3 qe_bridge/fft/patch_qe_sumband.py /path/to/q-e
@@ -195,13 +195,16 @@ cd /path/to/q-e && make pw -j32
 ```
 
 ### 4.4 运行基准
-> **注意路径与绑核**：输入文件中 `pseudo_dir='../../pseudo/'` 相对于执行目录解析，建议在 `q-e/test-suite/pw_vdw` 下运行（或修改 `pseudo_dir` 为绝对路径）。多 rank 兼容 OpenMPI / MPICH / Slurm（`OMPI_COMM_WORLD_LOCAL_RANK` / `MPI_LOCALRANKID` / `SLURM_LOCALID` / `QECANN_DEV_ID`）。
+> **注意路径与绑核**：输入文件中 `pseudo_dir='../../pseudo/'` 相对于执行目录解析，建议先把基准 `.in` 拷贝到 `q-e/test-suite/pw_vdw` 下运行（或修改 `pseudo_dir` 为绝对路径）。多 rank 绑卡优先级：`QECANN_DEV_ID` > `OMPI_COMM_WORLD_LOCAL_RANK` > `MPI_LOCALRANKID` > `SLURM_LOCALID` > `PMI_LOCAL_RANK`。
 
 ```bash
+cd /path/to/q-e/test-suite/pw_vdw
+cp /path/to/qe-ascend/qe_bridge/benches/*.in .
+
 # 910C 双 Die（推荐 2 ranks/die × OMP=4, OPENBLAS=8；建议加 --bind-to none 防止单核绑定限制 OpenBLAS 线程）
 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=8 mpirun --bind-to none -np 4 ../../bin/pw.x -nk 4 -in bench_c_super128.in
 
-# 公平 CPU 纯 MPI 基线（未打补丁的 pw_cpu.x，40 核机器推荐 32×1）
+# 公平 CPU 纯 MPI 基线（打补丁前备份的 pw_cpu.x，40 核机器推荐 32×1）
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ../../bin/pw_cpu.x -nk 4 -in bench_c_super128.in
 ```
 

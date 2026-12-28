@@ -24,5 +24,6 @@ __pycache__/
 Thumbs.db
 .vscode/
 
-# Personal notes
+# Personal notes & workspace logs
 *.miora
+.workbuddy/

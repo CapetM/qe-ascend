@@ -67,8 +67,11 @@ cd /path/to/q-e && make pw -j32
 ```
 
 ### 3. Run Benchmarks
-Place a carbon pseudopotential named `C.UPF` (e.g., from SSSP / PSlibrary) under `pseudo_dir='../../pseudo/'` (run from `q-e/test-suite/pw_vdw` or set an absolute `pseudo_dir`):
+Before patching QE, build an unpatched CPU baseline binary if you want side-by-side comparison (`cd /path/to/q-e && make pw -j32 && cp bin/pw.x bin/pw_cpu.x`). Place the required pseudopotentials (e.g., `C.UPF`) under `pseudo_dir='../../pseudo/'`, then copy the benchmark inputs into `q-e/test-suite/pw_vdw`:
 ```bash
+cd /path/to/q-e/test-suite/pw_vdw
+cp /path/to/qe-ascend/qe_bridge/benches/*.in .
+
 # Dual-die Ascend 910C (recommended: 2 ranks/die × OMP=4, OPENBLAS=8)
 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=8 mpirun --bind-to none -np 4 ../../bin/pw.x -nk 4 -in bench_c_super128.in
 
