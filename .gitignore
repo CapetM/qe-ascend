@@ -27,3 +27,6 @@ Thumbs.db
 # Personal notes & workspace logs
 *.miora
 .workbuddy/
+
+# Upstream QE source tree (when cloned inside /mnt/workspace/qe_ascend)
+q-e/

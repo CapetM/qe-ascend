@@ -1,0 +1,56 @@
+&CONTROL
+  calculation = 'relax',
+  nstep = 25,
+  prefix = 'rh_n_slab',
+  pseudo_dir = '../../pseudo/',
+  outdir = './tmp_rh_n_slab/',
+  tprnfor = .true.,
+  tstress = .false.,
+  etot_conv_thr = 1.0d-5,
+  forc_conv_thr = 1.0d-4,
+/
+&SYSTEM
+  ibrav = 0,
+  nat = 17,
+  ntyp = 2,
+  ecutwfc = 40.0,
+  ecutrho = 320.0,
+  occupations = 'smearing',
+  smearing = 'mv',
+  degauss = 0.02,
+/
+&ELECTRONS
+  conv_thr = 1.0d-8,
+  mixing_beta = 0.3,
+  electron_maxstep = 100,
+/
+&IONS
+  ion_dynamics = 'bfgs',
+/
+ATOMIC_SPECIES
+  Rh 102.90550 Rh.pbe-rrkjus_lb.UPF
+  N   14.00670 N-PBE.upf
+CELL_PARAMETERS angstrom
+   5.416400  0.000000  0.000000
+  -2.708200  4.690740  0.000000
+   0.000000  0.000000 18.600000
+ATOMIC_POSITIONS crystal
+  Rh  0.000000  0.000000  0.000000  0 0 0
+  Rh  0.500000  0.000000  0.000000  0 0 0
+  Rh  0.000000  0.500000  0.000000  0 0 0
+  Rh  0.500000  0.500000  0.000000  0 0 0
+  Rh  0.333333  0.166667  0.118882  0 0 0
+  Rh  0.833333  0.166667  0.118882  0 0 0
+  Rh  0.333333  0.666667  0.118882  0 0 0
+  Rh  0.833333  0.666667  0.118882  0 0 0
+  Rh  0.166667  0.333333  0.237763  1 1 1
+  Rh  0.666667  0.333333  0.237763  1 1 1
+  Rh  0.166667  0.833333  0.237763  1 1 1
+  Rh  0.666667  0.833333  0.237763  1 1 1
+  Rh  0.000000  0.000000  0.356645  1 1 1
+  Rh  0.500000  0.000000  0.356645  1 1 1
+  Rh  0.000000  0.500000  0.356645  1 1 1
+  Rh  0.500000  0.500000  0.356645  1 1 1
+  N   0.380000  0.200000  0.435000  1 1 1
+K_POINTS automatic
+  4 4 1 0 0 0
