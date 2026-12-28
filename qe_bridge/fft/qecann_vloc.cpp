@@ -1251,7 +1251,7 @@ static const EthrProfile &get_ethr_profile() {
             if (!e || !*e) return;
             char *endp = nullptr;
             double v = std::strtod(e, &endp);
-            if (endp == e || *endp != '\0' || v < 0.0) {
+            if (endp == e || *endp != '\0' || !(v >= 0.0)) {
                 std::fprintf(stderr, "[QECANN] WARNING: ignoring invalid %s='%s' (keeping %.1e)\n", name, e, dst);
                 return;
             }
