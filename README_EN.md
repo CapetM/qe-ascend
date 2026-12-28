@@ -10,7 +10,7 @@
 
 ## Highlights
 
-- **Real End-to-End Speedup (Fair Baseline):** On a 128-atom graphite supercell (with `rotate_wfc_k` offload), full `PWSCF` wall time (including cold start) reaches **`3.33×`** (`51.45s vs 171.56s`) over the **optimal 40-core pure-MPI CPU baseline (`32×1`)**, cutting `wfcinit` from `14.83s` to **`7.88s`** (CPU `-84.9%`), `electrons` to **`3.72×`**, and Host CPU time by **`-66%`**.
+- **Real End-to-End Speedup (Fair Baseline):** On a 128-atom graphite supercell (with `rotate_wfc_k` offload), full `PWSCF` wall time (including cold start) reaches `51.45s` vs CPU `171.56s` (**`~3.05×` 10-step normalized** / `3.33×` raw wall), cutting `wfcinit` from `14.83s` to **`7.88s`** (Host CPU `-84.9%`) and total Host CPU time by **`-66%`**.
 - **Scientific Accuracy Across Physics Regimes:** Validated on insulators/semimetals, **ultrasoft pseudopotential (USPP) heavy metals (Au32)**, **multi-species catalysis slabs (Rh(111)+N 10-step BFGS relax)**, and **spin-polarized ferromagnets (Fe16, `nspin=2`)**. Total energy matches within **`-6.0` to `+3.08 µeV/atom`**, per-atom forces within **`4.2×10⁻⁷` to `4.5×10⁻⁶ Ry/bohr`**, with exact Fermi level and magnetization parity.
 - **Custom 40-Core AscendC Fused Scatter:** `qecann_scatter.asc` fuses 40-core `64 KB` UB burst zero-fill with UB row-buffered MTE3 scatter into a single kernel, bypassing both `aclnnScatter` (`~250 ms`) and `aclrtMemsetAsync` (`16.2 ms`) to hit **`5.12 ms` total** (incl. compact H2D, `max_err = 0.0`).
 - **Safe Fallback & Zero MPI Hang Risk:** Built-in guards for non-collinear `nspin=4`, atomic multi-tile commit, and automatic CPU fallback on any unsupported shape or runtime error.
@@ -46,7 +46,7 @@ flowchart LR
 | **16-atom Graphite** (`bench_c_s16_fs.in`) | `45×45×60`, Force+Stress | `2.69 s` | `4.79 s` *(incl. cold start)* | `0.56×` *(equal-rank `2.31×`)* | `vloc_psi` steady `8.72 ms` | `-5.9 µeV/atom`, `max\|ΔF\| = 4.2e-7` |
 | **32-atom Graphite** (`bench_c_super32.in`) | `45×45×120`, NC | `9.34 s` | **`6.67 s`** | **`1.40×`** | `DataCopyPad` unaligned rows `≤1e-6 Ry` parity | `-4.6 µeV/atom` *(crossover)* |
 | **64-atom Graphite** (`bench_c_super64.in`) | `96×96×60`, NC | `24.85 s` | **`19.66 s`** | **`1.26×`** | `electrons 1.49×`, `c_bands 2.02×` | `-3.74 µeV/atom` (9-iter parity) |
-| **128-atom Graphite** (`bench_c_super128.in`) | `96×96×120`, 512 e⁻ | `171.56 s` | **`51.45 s`** *(incl. `rotate_wfc_k`)* | **`3.33×`** | `wfcinit 14.83→7.88s`, `electrons 3.72×`, `c_bands 4.46×` | **`-2.80 µeV/atom`** *(10 iters; prior 5-kernel 61.32s / 2.80×)* |
+| **128-atom Graphite** (`bench_c_super128.in`) | `96×96×120`, 512 e⁻ | `171.56 s` *(11 iters)* | **`51.45 s`** *(10 iters, incl. `rotate_wfc_k`)* | **`3.05×`** *(10-step norm.; raw `3.33×`)* | `wfcinit 14.83→7.88s`, `electrons 3.38×/iter`, `sum_band 3.65×/call` | **`-2.80 µeV/atom`** *(prior 5-kernel 61.32s / 2.80×)* |
 | **32-atom FCC Au** (`bench_au_uspp_metal32.in`) | **USPP Metal** + MV smearing | `53.24 s` | **`42.36 s`** *(measured with single-point SCF `MIN_ETHR=1e-10`)* | **`1.26×`** | `electrons 1.75×`, `c_bands 1.99×`, `vloc_psi 2.48×` | `-3.50 µeV/atom`, `dEf = 0.0 meV`, `max\|ΔF\| = 4.52e-6` |
 | **16-atom BCC Fe** (`bench_fe_spin16.in`) | **`nspin=2` Magnet**, 100 iters | `257.45 s` | **`245.55 s`** | **`1.05×`** | `vloc_psi 1.72×` (~7,000 calls, zero drift) | `+3.08 µeV/atom`, `26.11 / 27.16 μB` exact |
 | **Rh(111)+N Catalysis Slab** (`bench_rh_n_slab_relax.in`) | **Multi-species USPP Slab**, 10-step BFGS (`45×45×144`) | `364.52 s` | `555.11 s` *(small grid + USPP FP64 guard)* | `0.66×` *(crossover bound)* | `9,568` AscendC scatter calls, zero crashes | **`+0.08 µeV/atom`**, `Δ\|F\| = 3.0e-6` *(10-step cum.)* |
@@ -125,17 +125,17 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 <details>
 <summary><strong>1. 128-Atom Per-Kernel Breakdown (bench_c_super128.in, incl. rotate_wfc_k offload)</strong></summary>
 
-| Metric | CPU `32×1` | 910C 5-Kernel (`v0.5.0`) | **910C 6-Kernel (`+rotate_wfc_k`)** | Latest Speedup / Notes |
+| Metric | CPU `32×1` *(11 iters)* | 910C 5-Kernel (`v0.5.0`, 11 iters) | **910C 6-Kernel (`+rotate_wfc_k`, 10 iters)** | Normalized Speedup (Raw in parens) |
 | :--- | ---: | ---: | ---: | :--- |
 | `! total energy` | `-1468.58778355 Ry` | `-1468.58780498 Ry` | **`-1468.58780988 Ry`** | **`-2.80 µeV/atom`** (`v0.5.0` `-2.28 µeV/atom` bitwise exact to host scatter) |
-| **`PWSCF`** WALL *(incl. cold start)* | `171.56 s` | `61.32 s` (`2.80×`) | **`51.45 s`** | **`3.33×`** (Host CPU time `419s → 141.1s`, **`-66%`**) |
+| **`PWSCF`** WALL *(incl. cold start)* | `171.56 s` | `61.32 s` (`2.80×`) | **`51.45 s`** | **`~3.05×`** *(10-step norm.; raw `3.33×`, Host CPU `419s→141.1s`)* |
 | **`init_run`** WALL | `17.08 s` | `16.23 s` | **`9.31 s`** | **`1.83×`** (Host CPU `64.23s → 13.21s`, **`-79.4%`**) |
-| **`wfcinit`** WALL | — | `14.83 s` | **`7.88 s`** | **`-46.9%`** vs `v0.5.0` (CPU `60.40s → 9.12s`, **`-84.9%`**) |
-| **`electrons`** WALL | `153.84 s` | `44.64 s` (`3.45×`) | **`41.34 s`** *(10 iters)* | **`3.72×`** |
-| **`c_bands`** WALL | `136.55 s` | `33.15 s` (`4.12×`) | **`30.64 s`** *(10 iters)* | **`4.46×`** |
-| **`vloc_psi`** WALL | `48.45 s` *(67 calls)* | `12.58 s` *(70 calls)* | **`11.35 s`** *(67 calls)* | **`4.27×`** |
-| **`sum_band`** WALL | `12.77 s` *(11 calls)* | `3.54 s` *(11 calls)* | **`3.18 s`** *(10 calls)* | **`4.02×`** |
-| **`cdiaghg`** WALL | `15.10 s` *(69 calls)* | `6.63 s` *(69 calls)* | **`6.47 s`** *(66 calls)* | **`2.33×`** |
+| **`wfcinit`** WALL | — | `14.83 s` | **`7.88 s`** | **`-46.9%`** vs `v0.5.0` (Host CPU `60.40s → 9.12s`, **`-84.9%`**) |
+| **`electrons`** WALL | `153.84 s` *(13.99s/iter)* | `44.64 s` (`3.45×`) | **`41.34 s`** *(4.13s/iter)* | **`3.38×`/iter** *(raw `3.72×`)* |
+| **`c_bands`** WALL | `136.55 s` *(12.41s/iter)* | `33.15 s` (`4.12×`) | **`30.64 s`** *(3.06s/iter)* | **`4.05×`/iter** *(raw `4.46×`)* |
+| **`vloc_psi`** WALL | `48.45 s` *(67 calls)* | `12.58 s` *(70 calls)* | **`11.35 s`** *(67 calls)* | **`4.27×`** *(exact 67 calls)* |
+| **`sum_band`** WALL | `12.77 s` *(11 calls, 1.16s)* | `3.54 s` *(11 calls)* | **`3.18 s`** *(10 calls, 0.32s)* | **`3.65×`/call** *(raw `4.02×`)* |
+| **`cdiaghg`** WALL | `15.10 s` *(69 calls)* | `6.63 s` *(69 calls)* | **`6.47 s`** *(66 calls)* | **`2.23×`/call** *(raw `2.33×`)* |
 
 </details>
 

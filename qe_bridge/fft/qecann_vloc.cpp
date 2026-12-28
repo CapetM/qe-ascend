@@ -1242,13 +1242,24 @@ static const EthrProfile &get_ethr_profile() {
         bool fast = (profEnv && std::string(profEnv) == "fast");
         EthrProfile cfg{
             fast ? "fast" : "safe",
-            fast ? 1.0e-11 : 1.0e-11,
+            1.0e-11,
             fast ? 1.0e-10 : 0.5,
             fast ? 1.0e-10 : 0.5,
         };
-        if (const char *e = std::getenv("QECANN_VLOC_MIN_ETHR")) cfg.vlocMin = std::atof(e);
-        if (const char *e = std::getenv("QECANN_CALBEC_MIN_ETHR")) cfg.calbecMin = std::atof(e);
-        if (const char *e = std::getenv("QECANN_CEGTERG_MIN_ETHR")) cfg.cegMin = std::atof(e);
+        auto parseEthr = [](const char *name, double &dst) {
+            const char *e = std::getenv(name);
+            if (!e || !*e) return;
+            char *endp = nullptr;
+            double v = std::strtod(e, &endp);
+            if (endp == e || *endp != '\0' || v < 0.0) {
+                std::fprintf(stderr, "[QECANN] WARNING: ignoring invalid %s='%s' (keeping %.1e)\n", name, e, dst);
+                return;
+            }
+            dst = v;
+        };
+        parseEthr("QECANN_VLOC_MIN_ETHR", cfg.vlocMin);
+        parseEthr("QECANN_CALBEC_MIN_ETHR", cfg.calbecMin);
+        parseEthr("QECANN_CEGTERG_MIN_ETHR", cfg.cegMin);
         std::fprintf(stderr,
             "[QECANN] profile=%s vloc_min_ethr=%.1e calbec_min_ethr=%.1e cegterg_min_ethr=%.1e\n",
             cfg.name, cfg.vlocMin, cfg.calbecMin, cfg.cegMin);

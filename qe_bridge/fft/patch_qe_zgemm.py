@@ -245,6 +245,8 @@ def patch_rotate_wfc_k(qe_root: Path) -> None:
             else:
                 lines[i] = re.sub(r"\bCALL\s+ZGEMM\s*\(", "CALL qzgmm(", line, count=1, flags=re.IGNORECASE)
                 count += 1
+    if re.search(r"\boverlap\b", src, flags=re.IGNORECASE):
+        assert skipped >= 1, f"Safety guard: `overlap` found in {f90} but skipped={skipped} USPP `sc` calls!"
     f90.write_text("".join(lines), encoding="utf-8")
     print(f"Patched {f90} ({count} CALL ZGEMM sites -> qzgmm, {skipped} USPP overlap `sc` site(s) kept in FP64)")
 
