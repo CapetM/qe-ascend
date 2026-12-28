@@ -50,6 +50,7 @@ flowchart LR
 | **32-atom FCC Au** (`bench_au_uspp_metal32.in`) | **USPP Metal** + MV smearing | `53.24 s` | **`42.36 s`** *(measured with single-point SCF `MIN_ETHR=1e-10`)* | **`1.26×`** | `electrons 1.75×`, `c_bands 1.99×`, `vloc_psi 2.48×` | `-3.50 µeV/atom`, `dEf = 0.0 meV`, `max\|ΔF\| = 4.52e-6` |
 | **16-atom BCC Fe** (`bench_fe_spin16.in`) | **`nspin=2` Magnet**, 100 iters | `257.45 s` | **`245.55 s`** | **`1.05×`** | `vloc_psi 1.72×` (~7,000 calls, zero drift) | `+3.08 µeV/atom`, `26.11 / 27.16 μB` exact |
 | **Rh(111)+N Catalysis Slab** (`bench_rh_n_slab_relax.in`) | **Multi-species USPP Slab**, 10-step BFGS (`45×45×144`) | `364.52 s` | `555.11 s` *(small grid + USPP FP64 guard)* | `0.66×` *(crossover bound)* | `9,568` AscendC scatter calls, zero crashes | **`+0.08 µeV/atom`**, `Δ\|F\| = 3.0e-6` *(10-step cum.)* |
+| **Rh(111)-p(3×3)+N** (`bench_rh3x3_n_slab.in`) | **37-atom USPP Slab**, 545 e⁻, Forces | `258.85 s` | **`253.25 s`** *(default safe `258.76s`)* | **`1.02×`** *(default `1.00×`)* | `add_vuspsi 5.16×`, `calbec 4.06×`, `c_bands 1.20×` | **`0.00 µeV/atom`** *(8-digit exact)*, `Total force` exact |
 
 ![32-Atom Crossover & Hotspot Migration](docs/figs/scaling_hotspot.svg)
 

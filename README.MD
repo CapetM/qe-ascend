@@ -52,6 +52,7 @@ flowchart LR
 | **32 原子 FCC Au** (`bench_au_uspp_metal32.in`) | **USPP 金属** + MV smearing + 多 k | `53.24 s` | **`42.36 s`** *(单点 SCF 激进门限 `1e-10` 实测)* | **`1.26×`** | `electrons 1.75×`, `c_bands 1.99×`, `vloc_psi 2.48×` | `-3.50 µeV/atom`, `dEf = 0.0 meV`, `max\|ΔF\| = 4.52e-6` |
 | **16 原子 BCC Fe** (`bench_fe_spin16.in`) | **`nspin=2` 铁磁金属**, 100 步 | `257.45 s` | **`245.55 s`** | **`1.05×`** | `vloc_psi 1.72×` (~7,000 次零漂移) | `+3.08 µeV/atom`, 磁矩 `26.11 / 27.16 μB` 一致 |
 | **Rh(111)+N 催化表面** (`bench_rh_n_slab_relax.in`) | **多物种 USPP Slab**, 10 步 BFGS (`45×45×144`) | `364.52 s` | `555.11 s` *(小网格+USPP FP64 守卫)* | `0.66×` *(加速边界对照)* | `9,568` 次 AscendC 散射零报错 | **`+0.08 µeV/atom`**, `Δ\|F\| = 3.0e-6` *(10 步累计)* |
+| **Rh(111)-p(3×3)+N** (`bench_rh3x3_n_slab.in`) | **37 原子大催化 Slab**, 545 e⁻, 含力 | `258.85 s` | **`253.25 s`** *(默认安全 `258.76s`)* | **`1.02×`** *(默认 `1.00×`)* | `add_vuspsi 5.16×`, `calbec 4.06×`, `c_bands 1.20×` | **`0.00 µeV/atom`** *(8 位逐位一致)*, `Total force` 一致 |
 
 ![32 原子反超 32 核纯 MPI CPU 与热点迁移](docs/figs/scaling_hotspot.svg)
 
@@ -203,7 +204,7 @@ qe-ascend/
 ├── repro.sh                          # 一键构建、冒烟校验与完整精度门禁脚本
 ├── docs/figs/                        # 性能与消融图表（SVG）
 └── qe_bridge/
-    ├── benches/                      # 10 个基准测试输入（C 4~128 原子、Au32、Fe16、Rh(111)+N 催化表面）
+    ├── benches/                      # 11 个基准测试输入（C 4~128 原子、Au32、Fe16、Rh(111) p(2×2)/p(3×3)+N 催化表面）
     └── fft/                          # 卸载核心源码、AscendC 算子与 QE 补丁脚本
         ├── CMakeLists.txt            # 自动构建 libqecann_vloc.so + libqecann_scatter.so
         ├── qecann_vloc.cpp           # 五算子融合卸载主库（双 Die、缓存、USPP 混合精度门控）
