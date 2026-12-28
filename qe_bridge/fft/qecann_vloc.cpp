@@ -1243,11 +1243,11 @@ int qecann_vloc_psi_3d_sparse(
     double *hpsi_interleaved)
 {
     if (m <= 0 || n <= 0 || nr1 <= 0 || nr2 <= 0 || nr3 <= 0) return 0;
-    // For USPP late-BFGS / tight-SCF steps (ethr < 1e-10), fall back to exact CPU FP64
-    // so FP32 residual noise cannot cause linear dependence in Davidson ZPOTRF.
-    // NC calculations always pass g_ceg_ethr = 1.0 and are unaffected.
+    // For USPP tight-SCF / late-BFGS steps (ethr < 1e-8, below FP32 epsilon 1.2e-7),
+    // fall back to exact CPU FP64 so FP32 residual noise cannot cause linear dependence
+    // in Davidson ZPOTRF. NC calculations always pass g_ceg_ethr = 1.0 and are unaffected.
     const char *vEthrEnv = std::getenv("QECANN_VLOC_MIN_ETHR");
-    double vMinEthr = vEthrEnv ? std::atof(vEthrEnv) : 1.0e-10;
+    double vMinEthr = vEthrEnv ? std::atof(vEthrEnv) : 1.0e-8;
     if (vMinEthr > 0.0 && g_ceg_ethr < vMinEthr) return 1;
 
     // Cap per-call batch size on large grids so one-time wfcinit (e.g. m=576 on 96x96x60)
@@ -1601,8 +1601,10 @@ int qecann_calbec_k(
     const double *beta_dp, const double *psi_dp, double *betapsi_dp)
 {
     if (!zgemm_enabled() || m < 8 || nkb < 16 || npw < 256) return 1;
+    // Keep USPP calbec_k (used directly by S|psi>) in FP64 by default (ethr < 0.5);
+    // NC calculations pass g_ceg_ethr = 1.0 and stay 100% on 910C Cube Core.
     const char *cbEthrEnv = std::getenv("QECANN_CALBEC_MIN_ETHR");
-    double cbMinEthr = cbEthrEnv ? std::atof(cbEthrEnv) : 1.0e-9;
+    double cbMinEthr = cbEthrEnv ? std::atof(cbEthrEnv) : 0.5;
     if (cbMinEthr > 0.0 && g_ceg_ethr < cbMinEthr) return 1;
     std::lock_guard<std::mutex> lk(g_vloc.mu);
     if (g_vloc.init() != 0) return 1;
@@ -1691,7 +1693,7 @@ int qecann_add_vuspsi_k(
 {
     if (!zgemm_enabled() || m_i < 8 || nkb_i < 16 || n_i < 256) return 1;
     const char *avEthrEnv = std::getenv("QECANN_VLOC_MIN_ETHR");
-    double avMinEthr = avEthrEnv ? std::atof(avEthrEnv) : 1.0e-10;
+    double avMinEthr = avEthrEnv ? std::atof(avEthrEnv) : 1.0e-8;
     if (avMinEthr > 0.0 && g_ceg_ethr < avMinEthr) return 1;
     std::lock_guard<std::mutex> lk(g_vloc.mu);
     if (g_vloc.init() != 0) return 1;
@@ -1791,8 +1793,10 @@ int qecann_zgemm_ceg(
     if (!zgemm_enabled()) return 1;
     const char *cegEnv = std::getenv("QECANN_CEGTERG_ZGEMM");
     if (cegEnv && cegEnv[0] == '0') return 1;
+    // Keep USPP Davidson subspace rotations in FP64 by default (ethr < 0.5) so psi and spsi
+    // remain strictly S-consistent across multi-step BFGS relax; NC (ethr = 1.0) stays on 910C.
     const char *ethrEnv = std::getenv("QECANN_CEGTERG_MIN_ETHR");
-    double minEthr = ethrEnv ? std::atof(ethrEnv) : 1.0e-10;
+    double minEthr = ethrEnv ? std::atof(ethrEnv) : 0.5;
     if (minEthr > 0.0 && g_ceg_ethr < minEthr) return 1;
 
     char ca = static_cast<char>(ta >= 'a' && ta <= 'z' ? ta - 32 : ta);

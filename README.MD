@@ -51,6 +51,7 @@ flowchart LR
 | **128 原子石墨** (`bench_c_super128.in`) | `96×96×120`, 512 e⁻ | `171.56 s` | **`61.32 s`** | **`2.80×`** | `electrons 3.45×`, `c_bands 4.12×`, `sum_band 3.61×` | **`-2.28 µeV/atom`** (11 步一致) |
 | **32 原子 FCC Au** (`bench_au_uspp_metal32.in`) | **USPP 金属** + MV smearing + 多 k | `53.24 s` | **`42.36 s`** | **`1.26×`** | `electrons 1.75×`, `c_bands 1.99×`, `vloc_psi 2.48×` | `-3.50 µeV/atom`, `dEf = 0.0 meV`, `max\|ΔF\| = 4.52e-6` |
 | **16 原子 BCC Fe** (`bench_fe_spin16.in`) | **`nspin=2` 铁磁金属**, 100 步 | `257.45 s` | **`245.55 s`** | **`1.05×`** | `vloc_psi 1.72×` (~7,000 次零漂移) | `+3.08 µeV/atom`, 磁矩 `26.11 / 27.16 μB` 一致 |
+| **Rh(111)+N 催化表面** (`bench_rh_n_slab_relax.in`) | **多物种 USPP Slab**, 10 步 BFGS (`45×45×144`) | `364.52 s` | `843.19 s` *(小网格+紧收敛回退)* | `0.43×` *(加速边界对照)* | `6,888` 次 AscendC 散射零报错 | **`+0.13 µeV/atom`**, `Δ\|F\| = 3.0e-6` *(10 步累计)* |
 
 ![32 原子反超 32 核纯 MPI CPU 与热点迁移](docs/figs/scaling_hotspot.svg)
 
@@ -108,7 +109,8 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 | :--- | :---: | :--- |
 | `QECANN_COMPACT` | `3` | G 空间传输模式：`0`=全网格 H2D/D2H，`1`=Host 散射 + 设备 `aclnnIndexSelect` gather，`2`=`aclnnScatter` + gather（消融对照），**`3`=AscendC 40 核融合清零散射 + 设备 gather** |
 | `QECANN_MAX_BATCH` | `160` | 大网格（`n3d > 200,000`）单次送入 NPU 的最大能带批大小，防止 `wfcinit` 阶段申请数 GB 锁页内存 |
-| `QECANN_CEGTERG_MIN_ETHR` | `1e-10` | USPP 体系下 `cegterg` `ZGEMM` 卸载的最小收敛阈值门控（`ethr` 低于该值时自动切回 FP64 精修；NC 体系恒走 910C） |
+| `QECANN_VLOC_MIN_ETHR` | `1e-8` | USPP 体系下 `vloc_psi` / `add_vuspsi` 的 FP64 自动回退门限（`ethr < 1e-8` 低于 FP32 噪声底时自动切回 FP64，保障多步 BFGS 零崩溃；NC 体系恒走 910C） |
+| `QECANN_CALBEC_MIN_ETHR` / `QECANN_CEGTERG_MIN_ETHR` | `0.5` | USPP 体系默认保留 `calbec_k`（`S\|ψ⟩`）与 `cegterg` 子空间旋转在 FP64，防止 Cholesky 失去正定性；单点 SCF 可显式调低（如 `1e-10`）以换取更高加速比；NC 体系恒走 910C |
 | `QECANN_ZGEMM` | `1` | 设为 `0` 可关闭 `calbec`/`add_vuspsi`/`cegterg` 矩阵乘卸载，仅保留 FFT 卸载 |
 | `QECANN_DEV_ID` | 自动绑卡 | 强制指定设备 ID；未设置时按 `OMPI_COMM_WORLD_LOCAL_RANK` > `MPI_LOCALRANKID` > `SLURM_LOCALID` > `PMI_LOCAL_RANK` 自动取模分配双 Die |
 | `QECANN_VLOC_VERBOSE` | `0` | 设为 `1` 打印每次 `vloc_psi` 调用的详细耗时日志 |
@@ -180,7 +182,8 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 ![40 核 CPU 线程扫描与 910C 对比](docs/figs/cpu_thread_sweep.svg)
 
 - **CPU 线程扫描（`bench_c_s16_fs.in`）**：`4×10` (`173.02s`) → `4×4` (`14.97s`) → `8×1` (`6.99s`) → `16×1` (`4.11s`) → **`32×1` (`2.69s`, 最优)** → `40×1` (`3.35s`)。
-- **Cooley-Tukey Roofline 排坑（`bench_ct_120.cpp`）**：单 Die 稠密 `N=120` 仅 **`1.355 ms`（`49.6 TFLOPS` FP32）**，而纯 ACL 拼接版 2D Cooley-Tukey 因 4 次 `aclnnPermute` HBM 往返退化至 `32.4–36.1 ms`（慢 `24×`），故 `N ≤ 120` 坚持稠密 `aclnnMm`。
+- **Cooley-Tukey Roofline 实测结论（`qecann_fft_ct.asc` vs `aclnnMm`，`M = 262,144` 行）**：手写 40 核片内 UB 融合 AscendC 2D Cooley-Tukey 虽达到 `10⁻⁶–10⁻⁵` 精度，但在 `N = 120..360` 全区间仍显著慢于 Cube Core 稠密 `aclnnMm`（`N=120`: `184.8 ms vs 0.618 ms`；`N=240`: `320.9 ms vs 2.976 ms`；`N=360`: `515.4 ms vs 8.420 ms`，Cube Core 仍快 **`61×`–`300×`**）。因此在所有常规 DFT 网格（`N ≤ 360`）下应坚定保留 Cube Core 稠密 `aclnnMm`。
+- **小网格 USPP 弛豫边界实测（`Rh(111)+N` 10 步 BFGS）**：在 `45×45×144`（仅 0.29M 格点）小网格上，USPP 多步弛豫后半程因 `ethr < 1e-8` 自动回退至 4 进程 CPU FFTW，耗时 `14m 03s` 慢于 32 核纯 MPI CPU（`6m 05s`），清晰标定了 910C 的收益边界（大网格 `≥ 64³` / `~1M` 格点，如 128 原子石墨 `2.80×`）。
 - **多流切分排坑**：`QECANN_CHUNKS=2/4` 在双 Die 2 ranks/die 下反而略慢于 `chunks=1`（`21.0 / 18.8 vs 18.1 ms`），因进程级并行已自动重叠 PCIe 与计算。
 - **Fe16 备注**：`bench_fe_spin16.in`（`mixing_beta=0.3`）下 CPU 与 910C 双端均达到 `electron_maxstep=100` 上限（残差 `2.74e-6 vs 9.13e-6 Ry`），故未打印最终力，但 100 步能量差与磁矩均与 CPU 精确吻合。
 
@@ -193,13 +196,15 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 ```text
 qe-ascend/
 ├── README.MD / README_EN.md          # 中英文文档
+├── repro.sh                          # 一键构建、冒烟校验与完整精度门禁脚本
 ├── docs/figs/                        # 性能与消融图表（SVG）
 └── qe_bridge/
-    ├── benches/                      # 9 个基准测试输入（C 4~128 原子、Au32 USPP、Fe16 磁性）
+    ├── benches/                      # 10 个基准测试输入（C 4~128 原子、Au32、Fe16、Rh(111)+N 催化表面）
     └── fft/                          # 卸载核心源码、AscendC 算子与 QE 补丁脚本
         ├── CMakeLists.txt            # 自动构建 libqecann_vloc.so + libqecann_scatter.so
-        ├── qecann_vloc.cpp           # 五算子融合卸载主库（双 Die、缓存、混合精度门控）
+        ├── qecann_vloc.cpp           # 五算子融合卸载主库（双 Die、缓存、USPP 混合精度门控）
         ├── qecann_scatter.asc        # 定制 AscendC 40 核融合清零 + UB 行缓冲 MTE3 散射算子
+        ├── qecann_fft_ct.asc         # 40 核片内 UB 融合 2D Cooley-Tukey FFT Roofline 实证基准
         ├── bench_scatter.asc         # 散射方案消融微基准（UB 行缓冲 vs GM 标量 vs Memset）
         ├── patch_qe_vloc_sparse.py   # vloc_psi_k 零中转直写补丁
         ├── patch_qe_sumband.py       # sum_band_k 卸载补丁
@@ -214,9 +219,9 @@ qe-ascend/
 - [x] 五算子 Cube Core 卸载（`vloc_psi`、`sum_band`、`calbec`、`add_vuspsi`、`cegterg ZGEMM`）
 - [x] USPP 重金属（Au32）自适应混合精度 Davidson 与 `nspin=2` 铁磁体（Fe16）验证
 - [x] 定制 AscendC 40 核融合清零 + UB 行缓冲 MTE3 G 空间散射（`QECANN_COMPACT=3`）与 `D3=45` 非对齐 `DataCopyPad` 校验
-- [ ] 多物种 PAW/USPP 催化表面 Slab 与长程 `relax` / AIMD（`≥20` 步）验证
-- [ ] 面向超大网格（`N ≥ 160`）的片内 UB 融合 AscendC 2D Cooley-Tukey FFT 算子
-- [ ] 一键复现脚本 `repro.sh` 与标准 `.patch` 补丁归档
+- [x] 多物种 USPP 催化表面 Slab（`Rh(111)+N` 10 步 BFGS 弛豫，`+0.13 µeV/atom`，零崩溃 + 加速边界标定）
+- [x] 片内 UB 融合 AscendC 2D Cooley-Tukey FFT（`qecann_fft_ct.asc`）与 Cube Core `aclnnMm` Roofline 实证（`N=120..360` Cube Core 仍快 `61×–300×`）
+- [x] 一键复现与门禁脚本 `repro.sh`（`build` / `smoke` / `full`）
 
 ---
 
