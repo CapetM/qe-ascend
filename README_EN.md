@@ -13,7 +13,7 @@
 All benchmarks compare the patched `pw.x` on **1× Ascend 910C (dual-die, 2×64 GiB HBM)** against an unpatched **`pw_cpu.x` (FFTW3)** on the same **40-core single-socket ARM host** (`CANN 9.0.0`, `QE 7.3.1`).
 
 ### 1. Physical Accuracy & Convergence Parity
-* **Energy difference (`4 / 16 / 32 / 64 / 128` atoms):** `-2.34` to `-6.0 µeV/atom` (128-atom 5-kernel: **`-2.34 µeV/atom`**), `fftw` calls = **`0`**.
+* **Energy difference (`4 / 16 / 32 / 64 / 128` atoms):** `-2.06` to `-6.0 µeV/atom` (128-atom 5-kernel: **`-2.06 µeV/atom`**), `fftw` calls = **`0`**.
 * **Per-atom forces (16-atom 5-step BFGS `relax`, 240 components):** **`max_{i,α} |F_NPU - F_CPU| = 4.20e-07 Ry/bohr`** (below QE's 6-decimal printing resolution floor of `5e-7`).
 * **Stress & pressure:** `|Δσ| < 1e-8 Ry/bohr³`, `|ΔP| < 0.01 kbar`.
 
@@ -27,11 +27,11 @@ A full CPU thread sweep revealed severe OpenMP contention in `pw_cpu.x`: **pure 
 | **16 atoms (`bench_c_s16_fs.in`)** `PWSCF` | **`2.69s`** | `4.79s` *(incl. `~1.5s` cold start)* | `0.56×` *(equal-rank `4×1=11.08s` → `2.31×`)* |
 | **32 atoms (`bench_c_super32.in`)** `PWSCF` / `electrons` | `9.34s` / `8.06s` | **`8.40s` / `5.63s`** | **`1.11×` / `1.43×`** |
 | **64 atoms (`bench_c_super64.in`, 5-kernel)** `PWSCF` / `electrons` / `c_bands` | `24.85s` / `21.66s` / `18.03s` | **`19.66s` / `14.54s` / `8.94s`** | **`1.26×` / `1.49×` / `2.02×`** |
-| **128 atoms (`bench_c_super128.in`, 5-kernel)** `PWSCF` *(incl. cold start)* | `171.56s` | **`74.67s`** | **`2.30×`** |
-| **128 atoms (5-kernel)** `electrons` / `c_bands` | `153.84s` / `136.55s` | **`57.85s` / `40.51s`** | **`2.66×` / `3.37×`** *(per-iter: `2.42×` / `3.06×`)* |
-| **128 atoms (5-kernel)** `vloc_psi` / `add_vuspsi` / `calbec` | `48.45s` / `12.39s` / `12.65s` | **`14.71s` / `2.13s` / `1.30s`** | **`3.29×` / `5.82×` / `9.73×`** |
+| **128 atoms (`bench_c_super128.in`, 5-kernel)** `PWSCF` *(incl. cold start)* | `171.56s` | **`63.17s`** | **`2.72×`** |
+| **128 atoms (5-kernel)** `electrons` / `c_bands` | `153.84s` / `136.55s` | **`46.29s` / `32.34s`** | **`3.32×` / `4.22×`** *(per-iter: `3.02×` / `3.84×`)* |
+| **128 atoms (5-kernel)** `vloc_psi` / `add_vuspsi` / `calbec` / `sum_band` | `48.45s` / `12.39s` / `12.65s` / `12.77s` | **`15.01s` / `2.02s` / `1.46s` / `6.70s`** | **`3.23×` / `6.13×` / `8.66×` / `1.91×`** |
 
-* **128-atom accuracy (`-1468.58780558 vs -1468.58778355 Ry`):** **`-2.34 µeV/atom`** (`vkb` HBM cache hit rate **`97.6%`**; `QECANN_MAX_BATCH=160` tiles both `vloc_psi` and `sum_band`).
+* **128-atom accuracy (`-1468.58780293 vs -1468.58778355 Ry`):** **`-2.06 µeV/atom`** (`vkb` HBM cache hit rate **`97.6%`**; split-real zero-copy transposed `cegterg` `ZGEMM` + zero-staging `sum_band` skipping empty bands).
 * **64-atom accuracy (`-734.29249061 vs -734.29247304 Ry`, 9 SCF iters):** **`-3.74 µeV/atom`** (isolated `calbec + add_vuspsi` FP32 error is `+2.1e-7 Ry = 0.045 µeV/atom`).
 * **Roofline verification (`bench_ct_120.cpp`):** single-die dense `N=120` runs in **`1.355 ms` (`49.6 TFLOPS` FP32)**, outperforming pure-ACL 2D Cooley-Tukey (`32.4–36.1 ms`) by `24×` due to HBM permute traffic.
 

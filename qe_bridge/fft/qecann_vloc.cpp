@@ -34,6 +34,15 @@ inline aclTensor *mk2d(void *p, int64_t r, int64_t c)
     return aclCreateTensor(shape, 2, ACL_FLOAT, stride, 0, ACL_FORMAT_ND, shape, 2, p);
 }
 
+inline aclTensor *mk2dT(void *p, int64_t r, int64_t c)
+{
+    // Zero-copy transposed view of row-major [c, r] as [r, c]
+    int64_t shape[2] = {r, c};
+    int64_t stride[2] = {1, r};
+    int64_t storage[1] = {r * c};
+    return aclCreateTensor(shape, 2, ACL_FLOAT, stride, 0, ACL_FORMAT_ND, storage, 1, p);
+}
+
 inline aclTensor *mk4d(void *p, int64_t d0, int64_t d1, int64_t d2, int64_t d3)
 {
     int64_t shape[4] = {d0, d1, d2, d3};
@@ -323,6 +332,18 @@ struct VlocState {
     int mm(void *a, void *b, void *c, int64_t M, int64_t K, int64_t N)
     {
         aclTensor *tA = mk2d(a, M, K), *tB = mk2d(b, K, N), *tC = mk2d(c, M, N);
+        uint64_t sz = 0; aclOpExecutor *ex = nullptr;
+        CHECK_ACL(aclnnMmGetWorkspaceSize(tA, tB, tC, 0, &sz, &ex));
+        if (ensureWs(sz) != 0) return -3;
+        CHECK_ACL(aclnnMm(ws, sz, ex, stream));
+        aclDestroyTensor(tA); aclDestroyTensor(tB); aclDestroyTensor(tC);
+        return 0;
+    }
+
+    int mmNT(void *a, void *b, void *c, int64_t M, int64_t K, int64_t N)
+    {
+        // Computes C[M, N] = A[M, K] @ B[N, K]^T without copying or permuting B
+        aclTensor *tA = mk2d(a, M, K), *tB = mk2dT(b, K, N), *tC = mk2d(c, M, N);
         uint64_t sz = 0; aclOpExecutor *ex = nullptr;
         CHECK_ACL(aclnnMmGetWorkspaceSize(tA, tB, tC, 0, &sz, &ex));
         if (ensureWs(sz) != 0) return -3;
@@ -749,6 +770,101 @@ int qecann_sum_band_3d(
                 double xr = static_cast<double>(re[c]);
                 double xi = static_cast<double>(im[c]);
                 dst[c] += w * (xr * xr + xi * xi);
+            }
+        }
+    }
+    return 0;
+}
+
+// Zero-copy-staging sparse sum_band_k entry point:
+// Scatters occupied bands directly from Fortran complex(dp) evc(lda, m) into pinned FP32 hBlkIn,
+// skipping zero-weight unoccupied bands, runs 6-op fused invFFT3D, and accumulates rho_r.
+int qecann_sum_band_3d_sparse(
+    int32_t lda, int32_t n, int32_t m,
+    int32_t nr1, int32_t nr2, int32_t nr3,
+    const int32_t *igk, const int32_t *nl,
+    const double *psi_interleaved,
+    const double *wg,
+    double *rho_r)
+{
+    if (m <= 0 || n <= 0 || nr1 <= 0 || nr2 <= 0 || nr3 <= 0) return 0;
+
+    // Collect only occupied bands (wg != 0)
+    std::vector<int32_t> active;
+    active.reserve(static_cast<size_t>(m));
+    for (int32_t b = 0; b < m; ++b) {
+        if (wg[b] != 0.0) active.push_back(b);
+    }
+    if (active.empty()) return 0;
+
+    std::lock_guard<std::mutex> lk(g_vloc.mu);
+    if (g_vloc.init() != 0) return -1;
+
+    int64_t D1 = nr3, D2 = nr2, D3 = nr1;
+    size_t n3d = static_cast<size_t>(D1) * D2 * D3;
+    size_t rowsPerBand = static_cast<size_t>(D1) * D2;
+    size_t blkPerBand = 2 * n3d;
+    const size_t d3s = static_cast<size_t>(D3);
+    const int32_t d3i = static_cast<int32_t>(D3);
+    const size_t stridePsi = static_cast<size_t>(lda) * 2;
+
+    const char *mbEnv = std::getenv("QECANN_MAX_BATCH");
+    int32_t maxB = mbEnv ? std::atoi(mbEnv) : 160;
+    if (maxB <= 0 || n3d <= 200000) maxB = static_cast<int32_t>(active.size());
+
+    if (g_vloc.ensureDims(D1, D2, D3) != 0) return -2;
+
+    static std::vector<int32_t> idxBlk;
+    idxBlk.resize(static_cast<size_t>(n));
+    for (int32_t i = 0; i < n; ++i) {
+        int32_t k0 = nl[igk[i] - 1] - 1;
+        int32_t row = k0 / d3i;
+        int32_t col = k0 - row * d3i;
+        idxBlk[i] = row * (2 * d3i) + col;
+    }
+    const int32_t *idxPtr = idxBlk.data();
+
+    for (size_t off = 0; off < active.size(); off += static_cast<size_t>(maxB)) {
+        int64_t B = static_cast<int64_t>(std::min<size_t>(static_cast<size_t>(maxB), active.size() - off));
+        size_t blkElems = static_cast<size_t>(B) * blkPerBand;
+        size_t blkBytes = blkElems * sizeof(float);
+        if (g_vloc.ensureBlkBufs(blkElems, n3d) != 0) return -2;
+
+        #pragma omp parallel for schedule(static)
+        for (int64_t bi = 0; bi < B; ++bi) {
+            int32_t b = active[off + static_cast<size_t>(bi)];
+            float *blk = g_vloc.hBlkIn + static_cast<size_t>(bi) * blkPerBand;
+            std::memset(blk, 0, blkPerBand * sizeof(float));
+            const double *pb = psi_interleaved + static_cast<size_t>(b) * stridePsi;
+            for (int32_t i = 0; i < n; ++i) {
+                int32_t idx = idxPtr[i];
+                blk[idx] = static_cast<float>(pb[2 * i]);
+                blk[idx + d3i] = static_cast<float>(pb[2 * i + 1]);
+            }
+        }
+
+        CHECK_ACL(aclrtMemcpyAsync(g_vloc.dBlkA, blkBytes, g_vloc.hBlkIn, blkBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+        if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w3ib, g_vloc.dBlkB, B * D1 * D2, 2 * D3, 2 * D3)) return -5;
+        if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D1, D2, 2, D3, 0, 1, 4, 3, 2)) return -5;
+        if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w2ib, g_vloc.dBlkB, B * D1 * D3, 2 * D2, 2 * D2)) return -5;
+        if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D1, D3, 2, D2, 0, 2, 4, 3, 1)) return -5;
+        if (g_vloc.mm(g_vloc.dBlkA, g_vloc.w1ib, g_vloc.dBlkB, B * D3 * D2, 2 * D1, 2 * D1)) return -5;
+        if (g_vloc.perm5(g_vloc.dBlkB, g_vloc.dBlkA, B, D3, D2, 2, D1, 0, 4, 2, 3, 1)) return -5;
+        CHECK_ACL(aclrtMemcpyAsync(g_vloc.hBlkOut, blkBytes, g_vloc.dBlkA, blkBytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
+        CHECK_ACL(aclrtSynchronizeStream(g_vloc.stream));
+
+        #pragma omp parallel for schedule(static)
+        for (size_t r = 0; r < rowsPerBand; ++r) {
+            double *dst = rho_r + r * d3s;
+            for (int64_t bi = 0; bi < B; ++bi) {
+                double w = wg[active[off + static_cast<size_t>(bi)]];
+                const float *re = g_vloc.hBlkOut + static_cast<size_t>(bi) * blkPerBand + r * 2 * d3s;
+                const float *im = re + d3s;
+                for (size_t c = 0; c < d3s; ++c) {
+                    double xr = static_cast<double>(re[c]);
+                    double xi = static_cast<double>(im[c]);
+                    dst[c] += w * (xr * xr + xi * xi);
+                }
             }
         }
     }
@@ -1228,89 +1344,112 @@ int qecann_zgemm_ceg(
 
     auto t0 = std::chrono::steady_clock::now();
     int64_t lda = lda_i, ldb = ldb_i, ldc = ldc_i;
-    // Row-major Cube Core mapping: X[N, 2*K] * Y[2*K, 2*M] = Z[N, 2*M]
-    size_t xElems = static_cast<size_t>(N) * static_cast<size_t>(2 * K);
-    size_t yElems = static_cast<size_t>(2 * K) * static_cast<size_t>(2 * M);
-    size_t zElems = static_cast<size_t>(N) * static_cast<size_t>(2 * M);
-    if (g_vloc.ensureZgBufs(xElems, zElems) != 0) return -2;
-    if (g_vloc.ensureZgB(yElems) != 0) return -2;
+    // Split-real layout: 100% sequential CPU reads & 50% less PCIe traffic for A
+    // hZgA = [B_re(N,K), B_im(N,K)], hZgB = [A_re, A_im] (size 2*M*K)
+    // dZgC = [C_re(N,M), C_im(N,M), T1(N,M), T2(N,M)]
+    size_t nk = static_cast<size_t>(N) * static_cast<size_t>(K);
+    size_t mk = static_cast<size_t>(M) * static_cast<size_t>(K);
+    size_t nm = static_cast<size_t>(N) * static_cast<size_t>(M);
+    if (g_vloc.ensureZgBufs(2 * nk, 4 * nm) != 0) return -2;
+    if (g_vloc.ensureZgB(2 * mk) != 0) return -2;
 
-    // Pack X = [B_re^T, B_im^T] of shape [N, 2*K]
-    const int64_t k2 = 2 * K;
+    // Pack B (K, N) col-major -> B_re[N, K], B_im[N, K] sequentially
+    float *hBre = g_vloc.hZgA;
+    float *hBim = g_vloc.hZgA + nk;
     #pragma omp parallel for schedule(static)
     for (int64_t j = 0; j < N; ++j) {
-        float *row = g_vloc.hZgA + static_cast<size_t>(j) * k2;
+        float *rr = hBre + static_cast<size_t>(j) * K;
+        float *ri = hBim + static_cast<size_t>(j) * K;
         const double *bj = b_dp + static_cast<size_t>(j * ldb) * 2;
         for (int64_t p = 0; p < K; ++p) {
-            row[p] = static_cast<float>(bj[2 * p]);
-            row[K + p] = static_cast<float>(bj[2 * p + 1]);
+            rr[p] = static_cast<float>(bj[2 * p]);
+            ri[p] = static_cast<float>(bj[2 * p + 1]);
         }
     }
 
-    // Pack Y of shape [2*K, 2*M]
-    const int64_t m2 = 2 * M;
-    float *Y = g_vloc.hZgB;
+    // Pack A sequentially (stride-1 reads for both 'C' and 'N'!)
+    float *hAre = g_vloc.hZgB;
+    float *hAim = g_vloc.hZgB + mk;
     if (ca == 'C') {
-        // A is (K, M) col-major -> Y = [[A_re, -A_im], [A_im, A_re]]
+        // A is (K, M) col-major -> A_re[M, K], A_im[M, K]
         #pragma omp parallel for schedule(static)
-        for (int64_t p = 0; p < K; ++p) {
-            float *rTop = Y + static_cast<size_t>(p) * m2;
-            float *rBot = Y + static_cast<size_t>(K + p) * m2;
-            for (int64_t i = 0; i < M; ++i) {
-                size_t off = static_cast<size_t>(i * lda + p) * 2;
-                float re = static_cast<float>(a_dp[off]);
-                float im = static_cast<float>(a_dp[off + 1]);
-                rTop[i] = re;
-                rTop[M + i] = -im;
-                rBot[i] = im;
-                rBot[M + i] = re;
+        for (int64_t i = 0; i < M; ++i) {
+            float *rr = hAre + static_cast<size_t>(i) * K;
+            float *ri = hAim + static_cast<size_t>(i) * K;
+            const double *aiPtr = a_dp + static_cast<size_t>(i * lda) * 2;
+            for (int64_t p = 0; p < K; ++p) {
+                rr[p] = static_cast<float>(aiPtr[2 * p]);
+                ri[p] = static_cast<float>(aiPtr[2 * p + 1]);
             }
         }
     } else {
-        // A is (M, K) col-major -> Y = [[A_re^T, A_im^T], [-A_im^T, A_re^T]]
+        // A is (M, K) col-major -> A_re[K, M], A_im[K, M]
         #pragma omp parallel for schedule(static)
         for (int64_t p = 0; p < K; ++p) {
-            float *rTop = Y + static_cast<size_t>(p) * m2;
-            float *rBot = Y + static_cast<size_t>(K + p) * m2;
+            float *rr = hAre + static_cast<size_t>(p) * M;
+            float *ri = hAim + static_cast<size_t>(p) * M;
             const double *ap = a_dp + static_cast<size_t>(p * lda) * 2;
             for (int64_t i = 0; i < M; ++i) {
-                float re = static_cast<float>(ap[2 * i]);
-                float im = static_cast<float>(ap[2 * i + 1]);
-                rTop[i] = re;
-                rTop[M + i] = im;
-                rBot[i] = -im;
-                rBot[M + i] = re;
+                rr[i] = static_cast<float>(ap[2 * i]);
+                ri[i] = static_cast<float>(ap[2 * i + 1]);
             }
         }
     }
 
-    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dZgA, xElems * sizeof(float), g_vloc.hZgA,
-                               xElems * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
-    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dZgB, yElems * sizeof(float), g_vloc.hZgB,
-                               yElems * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
-    if (g_vloc.mm(g_vloc.dZgA, g_vloc.dZgB, g_vloc.dZgC, N, 2 * K, 2 * M) != 0) return -5;
-    CHECK_ACL(aclrtMemcpyAsync(g_vloc.hZgC, zElems * sizeof(float), g_vloc.dZgC,
-                               zElems * sizeof(float), ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
+    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dZgA, 2 * nk * sizeof(float), g_vloc.hZgA,
+                               2 * nk * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dZgB, 2 * mk * sizeof(float), g_vloc.hZgB,
+                               2 * mk * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+
+    char *dBre = static_cast<char *>(g_vloc.dZgA);
+    char *dBim = dBre + nk * sizeof(float);
+    char *dAre = static_cast<char *>(g_vloc.dZgB);
+    char *dAim = dAre + mk * sizeof(float);
+    char *dCre = static_cast<char *>(g_vloc.dZgC);
+    char *dCim = dCre + nm * sizeof(float);
+    char *dT1  = dCim + nm * sizeof(float);
+    char *dT2  = dT1  + nm * sizeof(float);
+
+    if (ca == 'C') {
+        // C_re = B_re * A_re^T + B_im * A_im^T; C_im = B_im * A_re^T - B_re * A_im^T
+        if (g_vloc.mmNT(dBre, dAre, dT1, N, K, M) || g_vloc.mmNT(dBim, dAim, dT2, N, K, M) ||
+            g_vloc.add(dT1, dT2, dCre, N, M)) return -5;
+        if (g_vloc.mmNT(dBim, dAre, dT1, N, K, M) || g_vloc.mmNT(dBre, dAim, dT2, N, K, M) ||
+            g_vloc.sub(dT1, dT2, dCim, N, M)) return -5;
+    } else {
+        // C_re = B_re * A_re - B_im * A_im; C_im = B_re * A_im + B_im * A_re
+        if (g_vloc.mm(dBre, dAre, dT1, N, K, M) || g_vloc.mm(dBim, dAim, dT2, N, K, M) ||
+            g_vloc.sub(dT1, dT2, dCre, N, M)) return -5;
+        if (g_vloc.mm(dBre, dAim, dT1, N, K, M) || g_vloc.mm(dBim, dAre, dT2, N, K, M) ||
+            g_vloc.add(dT1, dT2, dCim, N, M)) return -5;
+    }
+
+    CHECK_ACL(aclrtMemcpyAsync(g_vloc.hZgC, 2 * nm * sizeof(float), dCre,
+                               2 * nm * sizeof(float), ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
     CHECK_ACL(aclrtSynchronizeStream(g_vloc.stream));
 
+    const float *hCre = g_vloc.hZgC;
+    const float *hCim = g_vloc.hZgC + nm;
     if (betaOne) {
         #pragma omp parallel for schedule(static)
         for (int64_t j = 0; j < N; ++j) {
-            const float *row = g_vloc.hZgC + static_cast<size_t>(j) * m2;
+            const float *rr = hCre + static_cast<size_t>(j) * M;
+            const float *ri = hCim + static_cast<size_t>(j) * M;
             double *cj = c_dp + static_cast<size_t>(j * ldc) * 2;
             for (int64_t i = 0; i < M; ++i) {
-                cj[2 * i] += static_cast<double>(row[i]);
-                cj[2 * i + 1] += static_cast<double>(row[M + i]);
+                cj[2 * i] += static_cast<double>(rr[i]);
+                cj[2 * i + 1] += static_cast<double>(ri[i]);
             }
         }
     } else {
         #pragma omp parallel for schedule(static)
         for (int64_t j = 0; j < N; ++j) {
-            const float *row = g_vloc.hZgC + static_cast<size_t>(j) * m2;
+            const float *rr = hCre + static_cast<size_t>(j) * M;
+            const float *ri = hCim + static_cast<size_t>(j) * M;
             double *cj = c_dp + static_cast<size_t>(j * ldc) * 2;
             for (int64_t i = 0; i < M; ++i) {
-                cj[2 * i] = static_cast<double>(row[i]);
-                cj[2 * i + 1] = static_cast<double>(row[M + i]);
+                cj[2 * i] = static_cast<double>(rr[i]);
+                cj[2 * i + 1] = static_cast<double>(ri[i]);
             }
         }
     }
