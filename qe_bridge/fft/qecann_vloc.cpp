@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <iostream>
 #include <mutex>
+#include <string>
 #include <vector>
 #include "acl/acl.h"
 #include "aclnnop/aclnn_add.h"
@@ -172,6 +174,20 @@ struct VlocState {
     std::vector<int64_t> idxCache1;
     int64_t idxCacheB = 0;
 
+    // Custom AscendC fused 40-core zero-fill + UB row-buffered MTE3 scatter
+    using AscendcZeroScatterFn = int (*)(
+        void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+        void *, void *, void *, void *, void *, void *, void *);
+    void *scatLib = nullptr;
+    AscendcZeroScatterFn scatFn = nullptr;
+    void *hScatTile = nullptr, *dScatTile = nullptr;
+    size_t capRowIdx = 0, capRowOff = 0, capColIdx = 0;
+    void *dRowIdx = nullptr, *dRowOff = nullptr, *dColIdx = nullptr;
+    std::vector<int32_t> scatCacheIdx;
+    int64_t scatCacheD1 = 0, scatCacheD2 = 0, scatCacheD3 = 0;
+    uint32_t scatNumRows = 0;
+    std::vector<int32_t> scatPerm;
+
     int ensureCompact(size_t needCpt)
     {
         if (needCpt <= capCpt) return 0;
@@ -209,6 +225,81 @@ struct VlocState {
         CHECK_ACL(aclrtMemcpyAsync(dIdx2, need2 * sizeof(int64_t), hIdx2, need2 * sizeof(int64_t), ACL_MEMCPY_HOST_TO_DEVICE, stream));
         idxCache1 = idx1;
         idxCacheB = B;
+        return 0;
+    }
+
+    int ensureScatterRows(const std::vector<int32_t> &idxBlk, int64_t D1, int64_t D2, int64_t D3)
+    {
+        if (scatCacheD1 == D1 && scatCacheD2 == D2 && scatCacheD3 == D3 && scatCacheIdx == idxBlk) return 0;
+        const int32_t n = static_cast<int32_t>(idxBlk.size());
+        const int32_t d3x2 = static_cast<int32_t>(2 * D3);
+        const size_t totalRows = static_cast<size_t>(D1) * static_cast<size_t>(D2);
+        if (n <= 0 || totalRows == 0 || D3 <= 0 || D3 > 4096) return -1;
+
+        static std::vector<int32_t> rowCnt, rowCur;
+        rowCnt.assign(totalRows, 0);
+        for (int32_t i = 0; i < n; ++i) {
+            int32_t r = idxBlk[static_cast<size_t>(i)] / d3x2;
+            rowCnt[static_cast<size_t>(r)]++;
+        }
+
+        static std::vector<int32_t> hRowIdx, hRowOff, hColIdx;
+        hRowIdx.clear();
+        hRowOff.clear();
+        rowCur.assign(totalRows, 0);
+        int32_t acc = 0;
+        for (size_t r = 0; r < totalRows; ++r) {
+            int32_t c = rowCnt[r];
+            if (c > 0) {
+                hRowIdx.push_back(static_cast<int32_t>(r));
+                hRowOff.push_back(acc);
+                rowCur[r] = acc;
+                acc += c;
+            }
+        }
+        const uint32_t numRows = static_cast<uint32_t>(hRowIdx.size());
+        hRowOff.push_back(acc);
+
+        scatPerm.resize(static_cast<size_t>(n));
+        hColIdx.assign(static_cast<size_t>(n) + 4096u, 0);
+        for (int32_t i = 0; i < n; ++i) {
+            int32_t off = idxBlk[static_cast<size_t>(i)];
+            int32_t r = off / d3x2;
+            int32_t col = off - r * d3x2;
+            int32_t pos = rowCur[static_cast<size_t>(r)]++;
+            scatPerm[static_cast<size_t>(pos)] = i;
+            hColIdx[static_cast<size_t>(pos)] = col;
+        }
+        hRowIdx.resize(static_cast<size_t>(numRows) + 16u, 0);
+        hRowOff.resize(static_cast<size_t>(numRows) + 16u, acc);
+
+        size_t needR = hRowIdx.size();
+        size_t needO = hRowOff.size();
+        size_t needC = hColIdx.size();
+        if (needR > capRowIdx) {
+            if (dRowIdx) aclrtFree(dRowIdx);
+            CHECK_ACL(aclrtMalloc(&dRowIdx, needR * sizeof(int32_t), ACL_MEM_MALLOC_HUGE_FIRST));
+            capRowIdx = needR;
+        }
+        if (needO > capRowOff) {
+            if (dRowOff) aclrtFree(dRowOff);
+            CHECK_ACL(aclrtMalloc(&dRowOff, needO * sizeof(int32_t), ACL_MEM_MALLOC_HUGE_FIRST));
+            capRowOff = needO;
+        }
+        if (needC > capColIdx) {
+            if (dColIdx) aclrtFree(dColIdx);
+            CHECK_ACL(aclrtMalloc(&dColIdx, needC * sizeof(int32_t), ACL_MEM_MALLOC_HUGE_FIRST));
+            capColIdx = needC;
+        }
+        CHECK_ACL(aclrtMemcpyAsync(dRowIdx, needR * sizeof(int32_t), hRowIdx.data(), needR * sizeof(int32_t), ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        CHECK_ACL(aclrtMemcpyAsync(dRowOff, needO * sizeof(int32_t), hRowOff.data(), needO * sizeof(int32_t), ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        CHECK_ACL(aclrtMemcpyAsync(dColIdx, needC * sizeof(int32_t), hColIdx.data(), needC * sizeof(int32_t), ACL_MEMCPY_HOST_TO_DEVICE, stream));
+
+        scatCacheIdx = idxBlk;
+        scatCacheD1 = D1;
+        scatCacheD2 = D2;
+        scatCacheD3 = D3;
+        scatNumRows = numRows;
         return 0;
     }
 
@@ -317,6 +408,26 @@ struct VlocState {
         CHECK_ACL(aclrtCreateEvent(&evE));
         float oneVal = 1.0f;
         one = aclCreateScalar(&oneVal, ACL_FLOAT);
+        {
+            Dl_info dli{};
+            std::string scatPath = "libqecann_scatter.so";
+            if (dladdr(reinterpret_cast<void *>(&build_twiddle), &dli) && dli.dli_fname) {
+                std::string p(dli.dli_fname);
+                auto pos = p.find_last_of('/');
+                if (pos != std::string::npos) scatPath = p.substr(0, pos + 1) + "libqecann_scatter.so";
+            }
+            scatLib = dlopen(scatPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!scatLib) scatLib = dlopen("libqecann_scatter.so", RTLD_NOW | RTLD_LOCAL);
+            if (scatLib) {
+                scatFn = reinterpret_cast<AscendcZeroScatterFn>(dlsym(scatLib, "qecann_ascendc_zero_scatter_rows"));
+                if (scatFn) {
+                    if (aclrtMallocHost(&hScatTile, 32) != ACL_SUCCESS ||
+                        aclrtMalloc(&dScatTile, 32, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+                        scatFn = nullptr;
+                    }
+                }
+            }
+        }
         initialized = true;
         return 0;
     }
@@ -648,6 +759,7 @@ void print_summary_atexit()
         std::cout << "[QECANN-VLOC-SUMMARY] dev=" << g_vloc.devId
                   << " calls=" << g_vloc.calls
                   << " v_hits=" << g_vloc.vCacheHits
+                  << " asc_scat=" << (g_vloc.scatFn ? 1 : 0)
                   << " avg_dev_ms=" << (g_vloc.steadyCalls ? g_vloc.steadyDevMs / g_vloc.steadyCalls : g_vloc.totalDevMs)
                   << " avg_acl_ms=" << (g_vloc.steadyCalls ? g_vloc.steadyAclMs / g_vloc.steadyCalls : 0.0)
                   << " avg_copy_ms=" << (g_vloc.steadyCalls ? g_vloc.steadyCopyMs / g_vloc.steadyCalls : 0.0)
@@ -719,11 +831,11 @@ static bool zgemm_enabled()
     return !(e && e[0] == '0');
 }
 
-// QECANN_COMPACT: 0 = host scatter+gather, 1 (default) = host scatter + device aclnnIndexSelect gather, 2 = device aclnnScatter + aclnnIndexSelect
+// QECANN_COMPACT: 0 = host scatter+gather, 1 = host scatter + device gather, 2 = aclnnScatter + gather, 3 (default) = AscendC 40-core fused zero+scatter + device gather
 static int compact_mode()
 {
     const char *e = std::getenv("QECANN_COMPACT");
-    if (!e || e[0] == '\0') return 1;
+    if (!e || e[0] == '\0') return 3;
     return std::atoi(e);
 }
 
@@ -978,9 +1090,13 @@ int qecann_sum_band_3d_sparse(
     }
     const int32_t *idxPtr = idxBlk.data();
 
-    const bool useCompact = (compact_mode() >= 2);
+    const int cMode = compact_mode();
+    const bool useAscendcScatter = (cMode >= 3 && g_vloc.scatFn != nullptr && D3 <= 4096);
+    const bool useAclnnScatter = (cMode == 2);
     static std::vector<int64_t> sbIdx1;
-    if (useCompact) {
+    if (useAscendcScatter) {
+        if (g_vloc.ensureScatterRows(idxBlk, D1, D2, D3) != 0) return -2;
+    } else if (useAclnnScatter) {
         sbIdx1.resize(static_cast<size_t>(2 * n));
         for (int32_t i = 0; i < n; ++i) {
             sbIdx1[static_cast<size_t>(i)] = static_cast<int64_t>(idxPtr[i]);
@@ -1003,7 +1119,29 @@ int qecann_sum_band_3d_sparse(
         size_t blkBytes = blkElems * sizeof(float);
         if (g_vloc.ensureBlkBufs(blkElems, n3d) != 0) return -2;
 
-        if (useCompact) {
+        if (useAscendcScatter) {
+            int64_t n2 = 2 * static_cast<int64_t>(n);
+            size_t cptElems = static_cast<size_t>(B) * static_cast<size_t>(n2);
+            if (g_vloc.ensureCompact(cptElems + 8192u) != 0) return -2;
+            const int32_t *permPtr = g_vloc.scatPerm.data();
+            #pragma omp parallel for schedule(static)
+            for (int64_t bi = 0; bi < B; ++bi) {
+                int32_t b = active[off + static_cast<size_t>(bi)];
+                float *dst = g_vloc.hCpt + static_cast<size_t>(bi) * n2;
+                const double *pb = psi_interleaved + static_cast<size_t>(b) * stridePsi;
+                for (int32_t t = 0; t < n; ++t) {
+                    int32_t i = permPtr[t];
+                    dst[2 * t] = static_cast<float>(pb[2 * i]);
+                    dst[2 * t + 1] = static_cast<float>(pb[2 * i + 1]);
+                }
+            }
+            CHECK_ACL(aclrtMemcpyAsync(g_vloc.dCpt, cptElems * sizeof(float), g_vloc.hCpt,
+                                       cptElems * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+            if (g_vloc.scatFn(g_vloc.stream, static_cast<uint32_t>(B), static_cast<uint32_t>(n),
+                              g_vloc.scatNumRows, static_cast<uint32_t>(D3), static_cast<uint32_t>(blkPerBand),
+                              g_vloc.dCpt, g_vloc.dRowIdx, g_vloc.dRowOff, g_vloc.dColIdx,
+                              g_vloc.dBlkA, g_vloc.hScatTile, g_vloc.dScatTile) != 0) return -5;
+        } else if (useAclnnScatter) {
             int64_t n2 = 2 * static_cast<int64_t>(n);
             size_t cptElems = static_cast<size_t>(B) * static_cast<size_t>(n2);
             if (g_vloc.ensureCompact(cptElems) != 0) return -2;
@@ -1253,7 +1391,8 @@ int qecann_vloc_psi_3d_sparse(
     }
 
     const int cMode = compact_mode();
-    const bool useScatter = (cMode >= 2);
+    const bool useAscendcScatter = (cMode >= 3 && g_vloc.scatFn != nullptr && D3 <= 4096);
+    const bool useAclnnScatter = (cMode == 2);
     const bool useGather = (cMode >= 1);
     int64_t n2 = 2 * static_cast<int64_t>(n);
     size_t cptElems = static_cast<size_t>(B) * static_cast<size_t>(n2);
@@ -1266,11 +1405,26 @@ int qecann_vloc_psi_3d_sparse(
             vlIdx1[static_cast<size_t>(i)] = static_cast<int64_t>(idxPtr[i]);
             vlIdx1[static_cast<size_t>(n + i)] = static_cast<int64_t>(idxPtr[i] + d3i);
         }
-        if (g_vloc.ensureCompact(cptElems) != 0) return -2;
-        if (g_vloc.ensureIdx(vlIdx1, useScatter ? B : 1) != 0) return -2;
+        if (g_vloc.ensureCompact(cptElems + (useAscendcScatter ? 8192u : 0u)) != 0) return -2;
+        if (g_vloc.ensureIdx(vlIdx1, useAclnnScatter ? B : 1) != 0) return -2;
+    }
+    if (useAscendcScatter) {
+        if (g_vloc.ensureScatterRows(idxBlk, D1, D2, D3) != 0) return -2;
     }
 
-    if (useScatter) {
+    if (useAscendcScatter) {
+        const int32_t *permPtr = g_vloc.scatPerm.data();
+        #pragma omp parallel for schedule(static)
+        for (int64_t b = 0; b < B; ++b) {
+            float *dst = g_vloc.hCpt + static_cast<size_t>(b) * n2;
+            const double *pb = psi_interleaved + static_cast<size_t>(b) * stridePsi;
+            for (int32_t t = 0; t < n; ++t) {
+                int32_t i = permPtr[t];
+                dst[2 * t] = static_cast<float>(pb[2 * i]);
+                dst[2 * t + 1] = static_cast<float>(pb[2 * i + 1]);
+            }
+        }
+    } else if (useAclnnScatter) {
         #pragma omp parallel for schedule(static)
         for (int64_t b = 0; b < B; ++b) {
             float *row = g_vloc.hCpt + static_cast<size_t>(b) * n2;
@@ -1295,7 +1449,7 @@ int qecann_vloc_psi_3d_sparse(
     }
     auto t1 = std::chrono::steady_clock::now();
 
-    if (useScatter) {
+    if (useAscendcScatter || useAclnnScatter) {
         CHECK_ACL(aclrtMemcpyAsync(g_vloc.dCpt, cptBytes, g_vloc.hCpt, cptBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
     } else {
         CHECK_ACL(aclrtMemcpyAsync(g_vloc.dBlkA, blkBytes, g_vloc.hBlkIn, blkBytes, ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
@@ -1306,7 +1460,12 @@ int qecann_vloc_psi_3d_sparse(
 
     CHECK_ACL(aclrtRecordEvent(g_vloc.evS, g_vloc.stream));
 
-    if (useScatter) {
+    if (useAscendcScatter) {
+        if (g_vloc.scatFn(g_vloc.stream, static_cast<uint32_t>(B), static_cast<uint32_t>(n),
+                          g_vloc.scatNumRows, static_cast<uint32_t>(D3), static_cast<uint32_t>(blkPerBand),
+                          g_vloc.dCpt, g_vloc.dRowIdx, g_vloc.dRowOff, g_vloc.dColIdx,
+                          g_vloc.dBlkA, g_vloc.hScatTile, g_vloc.dScatTile) != 0) return -5;
+    } else if (useAclnnScatter) {
         CHECK_ACL(aclrtMemsetAsync(g_vloc.dBlkB, blkBytes, 0, blkBytes, g_vloc.stream));
         if (g_vloc.scatter2d(g_vloc.dBlkB, g_vloc.dIdx2, g_vloc.dCpt, g_vloc.dBlkA, B, static_cast<int64_t>(blkPerBand), n2)) return -5;
     }

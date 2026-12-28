@@ -4,7 +4,7 @@
 
 **更新日期：** 2026-12-28  
 **目标平台：** Ascend 910C（`Ascend910_9362` / `dav-2201`，双 Die，各 `64 GiB HBM`；Host：`40` 单线程物理核 / 1 socket / 1 NUMA，`240 GiB` RAM，CANN `9.0.0`）  
-**软件栈：** Quantum ESPRESSO `7.3.1`（`pw.x`）+ `libqecann_vloc.so`（五算子融合卸载：`vloc_psi_k` + `sum_band_k` + `calbec_k` + `add_vuspsi_k` + `cegterg ZGEMM`）
+**软件栈：** Quantum ESPRESSO `7.3.1`（`pw.x`）+ `libqecann_vloc.so` + `libqecann_scatter.so`（五算子 Cube Core 卸载 + 定制 AscendC 40 核融合清零/G 空间散射）
 
 ---
 
@@ -12,14 +12,14 @@
 
 * **精度与收敛门禁（全量通过）**
   * 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，240 个力分量）逐原子力最大偏差 **`max_{i,α} |F_NPU - F_CPU| = 4.20e-07 Ry/bohr`**（低于 `pw.x` 6 位小数打印分辨率 `5e-7`）；应力 `|Δσ| < 1e-8 Ry/bohr³`，压强 `|ΔP| < 0.01 kbar`。
-  * `4 / 16 / 32 / 64 / 128` 原子总能量差稳定收敛在 **`-2.28 ~ -6.0 µeV/atom`**（128 原子五算子全开 + 设备端 `|ψ|²` 规约 + `aclnnIndexSelect` 紧凑 gather **`-2.28 µeV/atom`**），`fftw` 调用归零；同输入连续运行总能量逐位一致。
-  * **通用物理场景（USPP 金属 & 自旋极化磁性）**：32 原子 FCC Au USPP 金属（352 e⁻、MV smearing、双网格、多 k 点）经自适应混合精度 Davidson 收敛与 CPU 同为 11 步，**`ΔE = -2.93 µeV/atom`、`dEf = +0.0000 meV`、`max|ΔF| = 3.61e-6 Ry/bohr`**；16 原子 `nspin=2` 铁磁 BCC Fe 跑满 100 步 SCF 零漂移，**`ΔE = +3.08 µeV/atom`**，总/绝对磁矩 **`26.11 / 27.16 μB`** 与 CPU 完全一致。
+  * `4 / 16 / 32 / 64 / 128` 原子总能量差稳定收敛在 **`-2.28 ~ -6.0 µeV/atom`**（128 原子五算子 + AscendC 融合散射 + 设备端 `|ψ|²` 规约 + `aclnnIndexSelect` 紧凑 gather **`-2.28 µeV/atom`**，与 Host 散射逐位一致），`fftw` 调用归零。
+  * **通用物理场景（USPP 金属 & 自旋极化磁性）**：32 原子 FCC Au USPP 金属（352 e⁻、MV smearing、双网格、多 k 点）经自适应混合精度 Davidson 收敛与 CPU 同为 11 步，**`ΔE = -3.50 µeV/atom`、`dEf = +0.0000 meV`、`max|ΔF| = 4.52e-6 Ry/bohr`**（96 个力分量）；16 原子 `nspin=2` 铁磁 BCC Fe 跑满 100 步 SCF 零漂移，**`ΔE = +3.08 µeV/atom`**，总/绝对磁矩 **`26.11 / 27.16 μB`** 与 CPU 完全一致。
 * **真实 40 核纯 MPI CPU 天花板 vs 910C（16 → 32 → 64 → 128 原子演进）**
   * 在 `40` 单线程物理核上，纯 MPI（`OMP=1`）远快于混合 OpenMP（16 原子 `4×10 = 173.02s` → `4×4 = 14.97s` → **`32×1 = 2.69s`**）。
   * **16 原子（`bench_c_s16_fs.in`）**：`4×4` 910C（`4.79s` 含 `~1.5s` 冷启动）慢于 `32×1` CPU（`2.69s`），同 rank（`4×1 = 11.08s`）下 **`2.31×`**。
   * **32 原子（`bench_c_super32.in`）**：`4×4` 910C（`OPENBLAS=8`，`8.40s` 含冷启动）正式反超 `32×1` CPU（`9.34s`，**`1.11×` `PWSCF`**），`electrons` **`1.43×`（`5.63s vs 8.06s`）**。
   * **64 原子（`bench_c_super64.in`，五算子全卸载 + `QECANN_MAX_BATCH=160`）**：对比 `32×1` 最优 CPU，**`c_bands` `2.02×`（`8.94s vs 18.03s`）**、**`electrons` `1.49×`（`14.54s vs 21.66s`）**、**`PWSCF` 含冷启动 `1.26×`（`19.66s vs 24.85s`）**。
-  * **128 原子（`bench_c_super128.in`，`512 e⁻`, `nbnd=320`, `grid=96×96×120`，同为 11 步 SCF）**：对比 `32×1` 最优 CPU，**`PWSCF` 含冷启动 `2.74×`（`62.66s vs 171.56s`）**、**`electrons` `3.35×`（`45.90s vs 153.84s`）**、**`c_bands` `4.11×`（`33.26s vs 136.55s`）**、**`vloc_psi` `3.79×`**、**`sum_band` `2.76×`**、**`calbec` `6.59×`**（全量 128-bit 哈希，命中 **`97.7%`**）、**`add_vuspsi` `4.36×`**。
+  * **128 原子（`bench_c_super128.in`，`512 e⁻`, `nbnd=320`, `grid=96×96×120`，同为 11 步 SCF）**：接入定制 **AscendC 40 核融合清零 + UB 行缓冲 MTE3 散射（`QECANN_COMPACT=3`）** 后，对比 `32×1` 最优 CPU，**`PWSCF` 含冷启动 `2.80×`（`61.32s vs 171.56s`）**、**`electrons` `3.45×`（`44.64s vs 153.84s`）**、**`c_bands` `4.12×`（`33.15s vs 136.55s`）**、**`vloc_psi` `3.85×`**、**`sum_band` `3.61×`**（`-23.4%`），且 Host CPU 总消耗腰斩（`419s → 201s`）。
 
 ---
 
@@ -67,32 +67,35 @@
 
 ### 1.4 128 原子石墨超胞 `bench_c_super128.in`（`4×4×2`，`512 e⁻`, `nbnd=320`, `grid=(96,96,120)`，同为 11 步 SCF）
 
-| 指标 | **CPU `32×1` *(40 核最优)*** | **910C 五算子 (`4×4`, `OB=8`)** | **对 `32×1` 加速比** |
+| 指标 | **CPU `32×1` *(40 核最优)*** | **910C 五算子 + AscendC 散射 (`4×4`, `OB=8`)** | **对 `32×1` 加速比** |
 | --- | ---: | ---: | :--- |
-| `! total energy` | `-1468.58778355 Ry` *(11 步)* | **`-1468.58780498 Ry`** *(11 步)* | 差 `-2.14e-5 Ry`（**`-2.28 µeV/atom`**，迭代步数一致） |
-| **`PWSCF`** WALL *(含冷启动)* | `171.56s` (`2m51.56s`) | **`62.66s`** (`1m 2.66s`) | **`2.74×`**（`init_run` `16.40s vs 17.08s`） |
-| **`electrons`** WALL | `153.84s` (`13.99s/步`) | **`45.90s`** (`4.17s/步`) | **`3.35×`** |
-| **`c_bands`** WALL | `136.55s` (`12.41s/步`) | **`33.26s`** (`3.02s/步`) | **`4.11×`**（`ceg_ms` `32.2–35.0 ms`） |
-| **`vloc_psi`** WALL | `48.45s` *(67 calls)* | **`12.78s`** *(70 calls)* | **`3.79×`**（`aclnnIndexSelect` 紧凑 D2H 压降 `60×`） |
-| **`sum_band`** WALL | `12.77s` *(11 calls)* | **`4.62s`** *(11 calls)* | **`2.76×`**（设备端 `|ψ|²` 规约，D2H `1.42 GB → 8.8 MB`） |
-| **`calbec`** WALL | `12.65s` *(67 calls)* | **`1.92s`** *(70 calls)* | **`6.59×`**（4-way SIMD 全量 128-bit 哈希，命中 **`97.7%`**） |
-| **`add_vuspsi`** WALL | `12.39s` *(67 calls)* | **`2.84s`** *(70 calls)* | **`4.36×`**（`vkb` 缓存命中 **`97.7%`**） |
-| **`cdiaghg`** WALL | `15.10s` *(69 calls)* | **`6.77s`** *(69 calls)* | **`2.23×`**（OpenBLAS `OB=8` 协同） |
+| `! total energy` | `-1468.58778355 Ry` *(11 步)* | **`-1468.58780498 Ry`** *(11 步)* | 差 `-2.14e-5 Ry`（**`-2.28 µeV/atom`**，与 Host 散射逐位一致） |
+| **`PWSCF`** WALL *(含冷启动)* | `171.56s` (`2m51.56s`) | **`61.32s`** (`1m 1.32s`) | **`2.80×`**（Host CPU 开销 `419s → 201s`，降 **`52%`**） |
+| **`electrons`** WALL | `153.84s` (`13.99s/步`) | **`44.64s`** (`4.06s/步`) | **`3.45×`** |
+| **`c_bands`** WALL | `136.55s` (`12.41s/步`) | **`33.15s`** (`3.01s/步`) | **`4.12×`** |
+| **`vloc_psi`** WALL | `48.45s` *(67 calls)* | **`12.58s`** *(70 calls)* | **`3.85×`**（H2D+D2H 双向 `60×` 紧凑传输） |
+| **`sum_band`** WALL | `12.77s` *(11 calls)* | **`3.54s`** *(11 calls)* | **`3.61×`**（AscendC 散射 + 设备端 `|ψ|²` 规约，较 `COMPACT=1` 再快 `23.4%`） |
+| **`calbec`** WALL | `12.65s` *(67 calls)* | **`2.24s`** *(70 calls，最优 `1.92s`)* | **`5.65×`**（4-way SIMD 全量 128-bit 哈希，命中 **`97.7%`**） |
+| **`add_vuspsi`** WALL | `12.39s` *(67 calls)* | **`2.89s`** *(70 calls)* | **`4.29×`**（`vkb` 缓存命中 **`97.7%`**） |
+| **`cdiaghg`** WALL | `15.10s` *(69 calls)* | **`6.63s`** *(69 calls)* | **`2.28×`**（OpenBLAS `OB=8` 协同） |
 
-* **非对称紧凑传输消融（`QECANN_COMPACT`）**：`QECANN_COMPACT=2` 同时在设备端启用 `aclnnScatter` + `aclnnIndexSelect` 时，`aclnnScatter` 在 `[160, 2.21M]` 触发 Vector Core 标量散射瓶颈（单次 `~200–250 ms`，`vloc_psi` 退化至 `30.47s`、`sum_band` 退化至 `9.59s`）；改为默认 `QECANN_COMPACT=1`（Host OpenMP scatter + Device `aclnnIndexSelect` gather）后，设备侧仅增加 `~4–6 ms`，但将 `vloc_psi` D2H 传输压降 `60×`、`avg_tot_ms` 从 `123–150 ms` 降至 **`89.7–110.2 ms`**（同 11 步 SCF 对照 `QECANN_COMPACT=0` 的 `vloc_psi` 由 `15.96s` 降至 **`12.78s`**）。
+* **G 空间双向紧凑传输演进（`QECANN_COMPACT=0/1/2/3`）**：
+  * `QECANN_COMPACT=2`（`aclnnScatter` + `aclnnIndexSelect`）：`aclnnScatter` 在 `[160, 2.21M]` 触发 Vector Core 标量瓶颈（单次 `~200–250 ms`，`vloc_psi` 退化至 `30.47s`）；
+  * `QECANN_COMPACT=1`（Host 散射 + `aclnnIndexSelect` 紧凑 gather）：D2H 压降 `60×`，`vloc_psi` 从 `15.96s`（`COMPACT=0`）降至 `12.78s`，`PWSCF = 62.66s`；
+  * **`QECANN_COMPACT=3`（默认，定制 AscendC `qecann_scatter.asc`）**：微基准实测 `aclrtMemsetAsync` 清零 `1.42 GB` 仅跑出 `~87 GB/s`（`16.204 ms`），于是将 **40 核 UB `DataCopy` 64 KB 突发清零（仅 `+0.858 ms`，~1.65 TB/s HBM 写带宽）** 与 **UB 行缓冲 MTE3 突发散射（`3.859 ms`）** 融合为单 kernel——单次 **Compact H2D（`23.6 MB`）+ 融合清零散射仅 `5.117 ms`（`max_err = 0.0e+00`）**，较 `aclnnScatter` 快 **`~50×`**、较原 Host 散射+全网格 H2D（`~45–55 ms`）快 **`~10×`**，端到端同时把 `sum_band` 压至 `3.54s`、`PWSCF` 压至 **`61.32s`（`2.80×`）**。
 
 ### 1.5 通用物理场景验证（USPP 重过渡金属 Au32 & 自旋极化铁磁金属 Fe16）
 
-| 体系与物理特性 | 指标 | **CPU `32×1`** | **910C 五算子 (`4×4`, `OB=8`)** | 精度 / 加速比 |
+| 体系与物理特性 | 指标 | **CPU `32×1`** | **910C 五算子 + AscendC 散射 (`4×4`, `OB=8`)** | 精度 / 加速比 |
 | --- | --- | ---: | ---: | :--- |
 | **Au32 FCC 金属 (`bench_au_uspp_metal32.in`)**（USPP 双网格 + MV smearing + 多 k 点 + 非零力） | `! total energy` / `E_F` | `-2139.06487138 Ry` / `15.6996 eV` | **`-2139.06487961 Ry` / `15.6996 eV`** | **`-3.50 µeV/atom`**，`dEf = 0.0000 meV`（均 11 步） |
-| | 96 个力分量 / 压强 | `0.039620` / `-25.36 kbar` | **`0.039617` / `-25.37 kbar`** | **`max\|ΔF\| = 3.61e-06 Ry/bohr`** *(1e-8 实测)* |
-| | **`PWSCF` / `electrons` / `c_bands`** | `53.24s / 44.96s / 40.38s` | **`43.25s / 26.41s / 20.86s`** | **`1.23×` / `1.70×` / `1.94×`** |
-| | `vloc_psi` / `calbec` / `add_vuspsi` | `9.38s / 5.06s / 3.06s` | **`4.02s / 1.49s / 0.75s`** | **`2.33×` / `3.40×` / `4.08×`** |
+| | 96 个力分量 / 压强 | `0.039620` / `-25.36 kbar` | **`0.039617` / `-25.37 kbar`** | **`max\|ΔF\| = 4.52e-06 Ry/bohr`** *(96 分量全量核对)* |
+| | **`PWSCF` / `electrons` / `c_bands`** | `53.24s / 44.96s / 40.38s` | **`42.36s / 25.65s / 20.32s`** | **`1.26×` / `1.75×` / `1.99×`** |
+| | `vloc_psi` / `sum_band` / `add_vuspsi` | `9.38s / 4.05s / 3.06s` | **`3.78s / 3.27s / 0.75s`** | **`2.48×` / `1.24×` / `4.08×`** |
 | **Fe16 铁磁金属 (`bench_fe_spin16.in`)**（`nspin=2` 双自旋通道 + MV smearing） | 第 100 步能量 / 磁矩 | `-875.56649770 Ry` / `26.11 (27.16) μB` | **`-875.56649408 Ry` / `26.11 (27.16) μB`** | **`+3.08 µeV/atom`**，总/绝对磁矩逐位一致；双端均在 `mixing_beta=0.3` 下达 100 步上限（残差 `2.74e-6 vs 9.13e-6 Ry`，故未打印最终力） |
 | | **`PWSCF` / `vloc_psi`** *(100 步)* | `257.45s / 88.17s` | **`245.55s / 51.13s`** | **`1.05×` / `1.72×`**（`~7,000` 次调用零漂移） |
 
-* **自适应混合精度 Davidson（仅对 USPP 生效，零损 NC 性能）**：在 Au32 USPP 金属上暴露出 FP32 `cegterg` 的两个真实数值边界——重叠矩阵 `sc` 触发 `cdiaghg` Cholesky 非正定、以及末步 `ethr < 1e-10` 残差相消撞上 FP32 噪声底板。`patch_qe_zgemm.py` 现仅将 USPP 的 2 处 `spsi`+`sc` 保留在 FP64，并对 `uspp = .TRUE.` 通过 `qecann_set_ceg_ethr(ethr)` 在 `ethr >= 1e-10` 时全速走 910C、末步精修自动切回 FP64；NC 体系全程全速走 910C（128 原子 `multiTile=true` 冒烟复测逐位一致 `-1468.58780498 Ry`、`PWSCF 63.69s`、`sum_band 4.54s`）。
+* **自适应混合精度 Davidson（仅对 USPP 生效，零损 NC 性能）**：在 Au32 USPP 金属上暴露出 FP32 `cegterg` 的两个真实数值边界——重叠矩阵 `sc` 触发 `cdiaghg` Cholesky 非正定、以及末步 `ethr < 1e-10` 残差相消撞上 FP32 噪声底板。`patch_qe_zgemm.py` 现仅将 USPP 的 2 处 `spsi`+`sc` 保留在 FP64，并对 `uspp = .TRUE.` 通过 `qecann_set_ceg_ethr(ethr)` 在 `ethr >= 1e-10` 时全速走 910C、末步精修自动切回 FP64；NC 体系全程全速走 910C。
 
 ### 1.6 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，`z: 0.750 → 0.765`）
 
@@ -151,8 +154,9 @@ qe-ascend/
     │   ├── bench_au_uspp_metal32.in # 32 原子 FCC Au USPP 金属 (MV smearing + 力/应力)
     │   └── bench_fe_spin16.in       # 16 原子 BCC Fe 铁磁金属 (nspin=2)
     └── fft/                         # 卸载核心源码与补丁
-        ├── CMakeLists.txt
+        ├── CMakeLists.txt           # 自动编 libqecann_vloc.so + libqecann_scatter.so
         ├── qecann_vloc.cpp          # 双Die + v_r/vkb缓存 + 11-op vloc_psi + 6-op sum_band + calbec/add_vuspsi/cegterg ZGEMM
+        ├── qecann_scatter.asc       # 定制 AscendC 40 核融合清零 + UB 行缓冲 MTE3 G 空间散射算子
         ├── patch_qe_vloc_sparse.py  # vloc_psi_k 零中转直写补丁
         ├── patch_qe_sumband.py      # sum_band_k 卸载补丁
         ├── patch_qe_zgemm.py        # calbec_k + add_vuspsi_k + cegterg ZGEMM 补丁
@@ -214,7 +218,6 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ../../bin/pw_cpu.x -nk 4 
 
 ## 5. 下一步路线图
 
-1. **定制 AscendC 向量化 G 空间 scatter**：绕开 `aclnnScatter` 标量瓶颈，补齐 H2D 侧 `60×` 压缩（已完成 D2H 侧 `aclnnIndexSelect` 紧凑 gather）。
-2. **更大规模多物种催化体系**：在已通过的 Au32 USPP 金属与 Fe16 `nspin=2` 基础上，拓展多物种 PAW/USPP 催化 slab 与长程 `relax`（`≥20` 步）。
-3. **片内 UB 融合 AscendC 2D Cooley-Tukey**：针对 `N ≥ 160` 超大网格避免 `aclnnPermute` HBM 往返开销。
-4. **一键复现与原始日志归档**：补齐自动化 `repro.sh` 门禁与标准 `.patch` 补丁集。
+1. **更大规模多物种催化体系**：在已通过的 Au32 USPP 金属与 Fe16 `nspin=2` 基础上，拓展多物种 PAW/USPP 催化 slab 与长程 `relax`（`≥20` 步）。
+2. **片内 UB 融合 AscendC 2D Cooley-Tukey**：针对 `N ≥ 160` 超大网格避免 `aclnnPermute` HBM 往返开销。
+3. **一键复现与原始日志归档**：补齐自动化 `repro.sh` 门禁与标准 `.patch` 补丁集。

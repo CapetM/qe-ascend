@@ -14,6 +14,10 @@ else()
     set(ASCEND_ROOT "/usr/local/Ascend/ascend-toolkit/latest")
 endif()
 
+find_program(BISHENG_COMPILER bisheng
+    HINTS "${ASCEND_ROOT}/compiler/ccec_compiler/bin" "$ENV{ASCEND_HOME_PATH}/compiler/ccec_compiler/bin"
+)
+
 add_library(qecann_vloc SHARED qecann_vloc.cpp)
 target_include_directories(qecann_vloc PRIVATE "${ASCEND_ROOT}/include")
 target_link_directories(qecann_vloc PRIVATE "${ASCEND_ROOT}/lib64")
@@ -22,10 +26,28 @@ target_link_libraries(qecann_vloc PRIVATE
     nnopbase
     opapi
     OpenMP::OpenMP_CXX
+    ${CMAKE_DL_LIBS}
 )
 target_compile_options(qecann_vloc PRIVATE -O3 -fPIC)
 set_target_properties(qecann_vloc PROPERTIES
     POSITION_INDEPENDENT_CODE ON
-    BUILD_RPATH "${ASCEND_ROOT}/lib64"
-    INSTALL_RPATH "${ASCEND_ROOT}/lib64"
+    BUILD_RPATH "${ASCEND_ROOT}/lib64;\$ORIGIN"
+    INSTALL_RPATH "${ASCEND_ROOT}/lib64;\$ORIGIN"
 )
+
+if(BISHENG_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/qecann_scatter.asc")
+    set(SCATTER_LIB "${CMAKE_CURRENT_BINARY_DIR}/libqecann_scatter.so")
+    add_custom_command(
+        OUTPUT "${SCATTER_LIB}"
+        COMMAND "${BISHENG_COMPILER}" -O3 -shared -fPIC -x asc --npu-arch=dav-2201
+            "${CMAKE_CURRENT_SOURCE_DIR}/qecann_scatter.asc"
+            -o "${SCATTER_LIB}"
+            "-I${ASCEND_ROOT}/include" "-L${ASCEND_ROOT}/lib64" -lascendcl
+            "-Wl,-rpath,${ASCEND_ROOT}/lib64"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/qecann_scatter.asc"
+        COMMENT "Building AscendC fused zero-fill + UB row scatter library (libqecann_scatter.so)"
+        VERBATIM
+    )
+    add_custom_target(qecann_scatter ALL DEPENDS "${SCATTER_LIB}")
+    add_dependencies(qecann_vloc qecann_scatter)
+endif()
