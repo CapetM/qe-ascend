@@ -89,7 +89,7 @@
 | | 96 个力分量 / 压强 | `0.039620` / `-25.36 kbar` | **`0.039621` / `-25.37 kbar`** | **`max\|ΔF\| = 3.61e-06 Ry/bohr`** |
 | | **`PWSCF` / `electrons` / `c_bands`** | `53.24s / 44.96s / 40.38s` | **`44.69s / 27.96s / 22.34s`** | **`1.19×` / `1.61×` / `1.81×`** |
 | | `vloc_psi` / `calbec` / `add_vuspsi` | `9.38s / 5.06s / 3.06s` | **`4.02s / 1.49s / 0.75s`** | **`2.33×` / `3.40×` / `4.08×`** |
-| **Fe16 铁磁金属 (`bench_fe_spin16.in`)**（`nspin=2` 双自旋通道 + MV smearing） | 第 100 步能量 / 磁矩 | `-875.56649770 Ry` / `26.11 (27.16) μB` | **`-875.56649408 Ry` / `26.11 (27.16) μB`** | **`+3.08 µeV/atom`**，总/绝对磁矩逐位一致 |
+| **Fe16 铁磁金属 (`bench_fe_spin16.in`)**（`nspin=2` 双自旋通道 + MV smearing） | 第 100 步能量 / 磁矩 | `-875.56649770 Ry` / `26.11 (27.16) μB` | **`-875.56649408 Ry` / `26.11 (27.16) μB`** | **`+3.08 µeV/atom`**，总/绝对磁矩逐位一致；双端均在 `mixing_beta=0.3` 下达 100 步上限（残差 `2.74e-6 vs 9.13e-6 Ry`，故未打印最终力） |
 | | **`PWSCF` / `vloc_psi`** *(100 步)* | `257.45s / 88.17s` | **`245.55s / 51.13s`** | **`1.05×` / `1.72×`**（`~7,000` 次调用零漂移） |
 
 * **自适应混合精度 Davidson（USPP 稳定性突破）**：在 Au32 USPP 金属上暴露出 FP32 `cegterg` 的两个真实数值边界——重叠矩阵 `sc` 触发 `cdiaghg` Cholesky 非正定、以及末步 `ethr < 1e-8` 残差相消撞上 FP32 噪声底板。`patch_qe_zgemm.py` 现将 `sc` 恒保 FP64，并通过 `qecann_set_ceg_ethr(ethr)` 在 `ethr >= 1e-8` 时全速走 910C Cube Core、末步精修（`ethr < 1e-8`）自动切回 FP64，兼顾收敛稳定与 `1.81×` `c_bands` 加速。
@@ -172,7 +172,7 @@ qe-ascend/
 * Ascend 910C（`dav-2201` / `Ascend910_9362`），CANN `9.0.0`（已 `source set_env.sh`）
 * Quantum ESPRESSO `7.3.1` 源码树（默认路径 `/mnt/workspace/qe_ascend/q-e`，如不同请修改 `patch_qe_*.py` 中的路径常量）
 * `g++`（支持 OpenMP `-fopenmp`）、`gfortran`、`OpenMPI`、`FFTW3`、`OpenBLAS`
-* 碳赝势 `C.UPF`（置于 `pseudo_dir='../../pseudo/'`，可在 QE 官方 SSSP / PSlibrary 获取并重命名）
+* 赝势（置于 `pseudo_dir='../../pseudo/'`）：碳 `C.UPF`（NC，SSSP/PSlibrary），以及通用物理基准使用的 `Au.pz-rrkjus_aewfc.UPF`（LDA/PZ USPP）与 `Fe.pz-n-nc.UPF`（LDA/PZ NC）
 
 ### 4.2 编译 `libqecann_vloc.so`
 支持 CMake 或直接 `g++` 编译：

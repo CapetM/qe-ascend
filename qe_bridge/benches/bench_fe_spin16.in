@@ -2,7 +2,7 @@
   calculation = 'scf',
   prefix = 'fe_spin16',
   pseudo_dir = '../../pseudo/',
-  outdir = '/tmp/qe_fe_spin16/',
+  outdir = './tmp_fe_spin16/',
   tprnfor = .true.,
   tstress = .true.,
 /

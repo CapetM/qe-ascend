@@ -126,8 +126,10 @@ def patch_cegterg(qe_root: Path) -> None:
     while i < len(lines):
         if re.search(r"\bCALL\s+ZGEMM\s*\(", lines[i], flags=re.IGNORECASE):
             stmt = lines[i]
-            if lines[i].rstrip().endswith("&") and i + 1 < len(lines):
-                stmt += lines[i + 1]
+            k = i
+            while lines[k].rstrip().endswith("&") and k + 1 < len(lines):
+                k += 1
+                stmt += lines[k]
             if re.search(r",\s*sc\s*\(", stmt, flags=re.IGNORECASE):
                 skipped_sc += 1
             else:

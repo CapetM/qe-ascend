@@ -2,7 +2,7 @@
   calculation = 'scf',
   prefix = 'au_metal32',
   pseudo_dir = '../../pseudo/',
-  outdir = '/tmp/qe_au_metal32/',
+  outdir = './tmp_au_metal32/',
   tprnfor = .true.,
   tstress = .true.,
 /
