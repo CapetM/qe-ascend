@@ -1596,7 +1596,7 @@ int qecann_zgemm_ceg(
     const char *cegEnv = std::getenv("QECANN_CEGTERG_ZGEMM");
     if (cegEnv && cegEnv[0] == '0') return 1;
     const char *ethrEnv = std::getenv("QECANN_CEGTERG_MIN_ETHR");
-    double minEthr = ethrEnv ? std::atof(ethrEnv) : 1.0e-8;
+    double minEthr = ethrEnv ? std::atof(ethrEnv) : 1.0e-10;
     if (minEthr > 0.0 && g_ceg_ethr < minEthr) return 1;
 
     char ca = static_cast<char>(ta >= 'a' && ta <= 'z' ? ta - 32 : ta);

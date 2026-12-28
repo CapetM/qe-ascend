@@ -85,14 +85,14 @@
 
 | 体系与物理特性 | 指标 | **CPU `32×1`** | **910C 五算子 (`4×4`, `OB=8`)** | 精度 / 加速比 |
 | --- | --- | ---: | ---: | :--- |
-| **Au32 FCC 金属 (`bench_au_uspp_metal32.in`)**（USPP 双网格 + MV smearing + 多 k 点 + 非零力） | `! total energy` / `E_F` | `-2139.06487138 Ry` / `15.6996 eV` | **`-2139.06487828 Ry` / `15.6996 eV`** | **`-2.93 µeV/atom`**，`dEf = 0.0000 meV`（均 11 步） |
-| | 96 个力分量 / 压强 | `0.039620` / `-25.36 kbar` | **`0.039621` / `-25.37 kbar`** | **`max\|ΔF\| = 3.61e-06 Ry/bohr`** |
-| | **`PWSCF` / `electrons` / `c_bands`** | `53.24s / 44.96s / 40.38s` | **`44.69s / 27.96s / 22.34s`** | **`1.19×` / `1.61×` / `1.81×`** |
+| **Au32 FCC 金属 (`bench_au_uspp_metal32.in`)**（USPP 双网格 + MV smearing + 多 k 点 + 非零力） | `! total energy` / `E_F` | `-2139.06487138 Ry` / `15.6996 eV` | **`-2139.06487961 Ry` / `15.6996 eV`** | **`-3.50 µeV/atom`**，`dEf = 0.0000 meV`（均 11 步） |
+| | 96 个力分量 / 压强 | `0.039620` / `-25.36 kbar` | **`0.039617` / `-25.37 kbar`** | **`max\|ΔF\| = 3.61e-06 Ry/bohr`** *(1e-8 实测)* |
+| | **`PWSCF` / `electrons` / `c_bands`** | `53.24s / 44.96s / 40.38s` | **`43.25s / 26.41s / 20.86s`** | **`1.23×` / `1.70×` / `1.94×`** |
 | | `vloc_psi` / `calbec` / `add_vuspsi` | `9.38s / 5.06s / 3.06s` | **`4.02s / 1.49s / 0.75s`** | **`2.33×` / `3.40×` / `4.08×`** |
 | **Fe16 铁磁金属 (`bench_fe_spin16.in`)**（`nspin=2` 双自旋通道 + MV smearing） | 第 100 步能量 / 磁矩 | `-875.56649770 Ry` / `26.11 (27.16) μB` | **`-875.56649408 Ry` / `26.11 (27.16) μB`** | **`+3.08 µeV/atom`**，总/绝对磁矩逐位一致；双端均在 `mixing_beta=0.3` 下达 100 步上限（残差 `2.74e-6 vs 9.13e-6 Ry`，故未打印最终力） |
 | | **`PWSCF` / `vloc_psi`** *(100 步)* | `257.45s / 88.17s` | **`245.55s / 51.13s`** | **`1.05×` / `1.72×`**（`~7,000` 次调用零漂移） |
 
-* **自适应混合精度 Davidson（USPP 稳定性突破）**：在 Au32 USPP 金属上暴露出 FP32 `cegterg` 的两个真实数值边界——重叠矩阵 `sc` 触发 `cdiaghg` Cholesky 非正定、以及末步 `ethr < 1e-8` 残差相消撞上 FP32 噪声底板。`patch_qe_zgemm.py` 现将 `sc` 恒保 FP64，并通过 `qecann_set_ceg_ethr(ethr)` 在 `ethr >= 1e-8` 时全速走 910C Cube Core、末步精修（`ethr < 1e-8`）自动切回 FP64，兼顾收敛稳定与 `1.81×` `c_bands` 加速。
+* **自适应混合精度 Davidson（仅对 USPP 生效，零损 NC 性能）**：在 Au32 USPP 金属上暴露出 FP32 `cegterg` 的两个真实数值边界——重叠矩阵 `sc` 触发 `cdiaghg` Cholesky 非正定、以及末步 `ethr < 1e-10` 残差相消撞上 FP32 噪声底板。`patch_qe_zgemm.py` 现仅将 USPP 的 2 处 `spsi`+`sc` 保留在 FP64，并对 `uspp = .TRUE.` 通过 `qecann_set_ceg_ethr(ethr)` 在 `ethr >= 1e-10` 时全速走 910C、末步精修自动切回 FP64；NC 体系全程全速走 910C（128 原子 `multiTile=true` 冒烟复测逐位一致 `-1468.58780498 Ry`、`PWSCF 63.69s`、`sum_band 4.54s`）。
 
 ### 1.6 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，`z: 0.750 → 0.765`）
 
