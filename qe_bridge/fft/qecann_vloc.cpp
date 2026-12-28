@@ -1226,6 +1226,9 @@ int qecann_sum_band_3d_sparse(
     return 0;
 }
 
+static double g_ceg_ethr = 1.0;
+void qecann_set_ceg_ethr(double ethr) { g_ceg_ethr = ethr; }
+
 // Zero-copy-staging sparse entry point:
 // Scatters Fortran complex(dp) psi(lda, m) directly into ACL pinned FP32 hInRe/hInIm
 // using 1-based igk(1:n) and nl(:), runs 3D Cube Core invFFT -> *v -> fwFFT,
@@ -1240,6 +1243,12 @@ int qecann_vloc_psi_3d_sparse(
     double *hpsi_interleaved)
 {
     if (m <= 0 || n <= 0 || nr1 <= 0 || nr2 <= 0 || nr3 <= 0) return 0;
+    // For USPP late-BFGS / tight-SCF steps (ethr < 1e-10), fall back to exact CPU FP64
+    // so FP32 residual noise cannot cause linear dependence in Davidson ZPOTRF.
+    // NC calculations always pass g_ceg_ethr = 1.0 and are unaffected.
+    const char *vEthrEnv = std::getenv("QECANN_VLOC_MIN_ETHR");
+    double vMinEthr = vEthrEnv ? std::atof(vEthrEnv) : 1.0e-10;
+    if (vMinEthr > 0.0 && g_ceg_ethr < vMinEthr) return 1;
 
     // Cap per-call batch size on large grids so one-time wfcinit (e.g. m=576 on 96x96x60)
     // does not allocate multi-GB pinned host/HBM buffers and waste seconds in aclrtMallocHost.
@@ -1592,6 +1601,9 @@ int qecann_calbec_k(
     const double *beta_dp, const double *psi_dp, double *betapsi_dp)
 {
     if (!zgemm_enabled() || m < 8 || nkb < 16 || npw < 256) return 1;
+    const char *cbEthrEnv = std::getenv("QECANN_CALBEC_MIN_ETHR");
+    double cbMinEthr = cbEthrEnv ? std::atof(cbEthrEnv) : 1.0e-9;
+    if (cbMinEthr > 0.0 && g_ceg_ethr < cbMinEthr) return 1;
     std::lock_guard<std::mutex> lk(g_vloc.mu);
     if (g_vloc.init() != 0) return 1;
 
@@ -1678,6 +1690,9 @@ int qecann_add_vuspsi_k(
     const double *vkb_dp, const double *ps_dp, double *hpsi_dp)
 {
     if (!zgemm_enabled() || m_i < 8 || nkb_i < 16 || n_i < 256) return 1;
+    const char *avEthrEnv = std::getenv("QECANN_VLOC_MIN_ETHR");
+    double avMinEthr = avEthrEnv ? std::atof(avEthrEnv) : 1.0e-10;
+    if (avMinEthr > 0.0 && g_ceg_ethr < avMinEthr) return 1;
     std::lock_guard<std::mutex> lk(g_vloc.mu);
     if (g_vloc.init() != 0) return 1;
 
@@ -1762,8 +1777,7 @@ int qecann_add_vuspsi_k(
 // Supports transa in {'C','N'}, transb == 'N', alpha == (1,0), beta in {(0,0),(1,0)}.
 // Uses dedicated dZgB/hZgB buffers so vkb HBM caches (dVkbC/dVkbN) remain untouched.
 // Returns 0 on NPU success, >0 to fall back to CPU ZGEMM, <0 on ACL error.
-static double g_ceg_ethr = 1.0;
-void qecann_set_ceg_ethr(double ethr) { g_ceg_ethr = ethr; }
+// g_ceg_ethr and qecann_set_ceg_ethr are defined above qecann_vloc_psi_3d_sparse.
 
 int qecann_zgemm_ceg(
     int32_t ta, int32_t tb,

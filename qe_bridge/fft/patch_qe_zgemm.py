@@ -117,8 +117,10 @@ def patch_cegterg(qe_root: Path) -> None:
         print(f"Backed up {f90} -> {bak}")
     src = bak.read_text(encoding="utf-8")
 
-    # Keep USPP overlap matrix `sc` (spsi^H * psi) ZGEMM calls in exact FP64 so LAPACK Cholesky
-    # in cdiaghg stays strictly positive-definite; NC (psi^H * psi) stays on 910C Cube Core.
+    # Keep all USPP overlap-vector (`spsi`) ZGEMM calls (both `sc = spsi^H * psi` and
+    # `spsi` subspace rotations) in exact FP64 so `spsi == S * psi` holds and LAPACK
+    # Cholesky in cdiaghg stays strictly positive-definite across multi-step BFGS relax;
+    # NC (`psi^H * psi`, `hpsi`, `hc`) and USPP `hpsi`/`hc`/`psi` stay on 910C Cube Core.
     count = 0
     skipped_sc = 0
     lines = src.splitlines(keepends=True)
@@ -130,7 +132,7 @@ def patch_cegterg(qe_root: Path) -> None:
             while lines[k].rstrip().endswith("&") and k + 1 < len(lines):
                 k += 1
                 stmt += lines[k]
-            if re.search(r",\s*sc\s*\(", stmt, flags=re.IGNORECASE) and re.search(r"\bspsi\s*\(", stmt, flags=re.IGNORECASE):
+            if re.search(r"\bspsi\s*\(", stmt, flags=re.IGNORECASE):
                 skipped_sc += 1
             else:
                 lines[i] = re.sub(r"\bCALL\s+ZGEMM\s*\(", "CALL qzgmm(", lines[i], count=1, flags=re.IGNORECASE)
@@ -141,6 +143,12 @@ def patch_cegterg(qe_root: Path) -> None:
     src = re.sub(
         r"(CALL\s+start_clock\s*\(\s*'cegterg'\s*\))",
         r"\1\n  IF ( uspp ) THEN\n     CALL qzeth(ethr)\n  ELSE\n     CALL qzeth(1.0d0)\n  ENDIF",
+        src,
+        flags=re.IGNORECASE,
+    )
+    src = re.sub(
+        r"(CALL\s+stop_clock\s*\(\s*'cegterg'\s*\))",
+        r"CALL qzeth(1.0d0)\n  \1",
         src,
         flags=re.IGNORECASE,
     )
