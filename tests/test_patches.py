@@ -69,7 +69,7 @@ def check_patch_zgemm_idempotent() -> None:
             "  IMPLICIT NONE",
             "  CALL start_clock('cegterg')",
             "  CALL ZGEMM('C', 'N', nbase, nbase, npw, (1.D0,0.D0), psi, npwx, hpsi, npwx, (0.D0,0.D0), hc, nvecx)",
-            "  CALL ZGEMM('C', 'N', nbase, nbase, npw, (1.D0,0.D0), spsi, npwx, psi, npwx, (0.D0,0.D0), sc, nvecx)",
+            "  CALL ZGEMM('C', 'N', nbase, nbase, npw, (1.D0,0.D0), spsi(1,1), npwx, psi(1,1), npwx, (0.D0,0.D0), sc(1,1), nvecx)",
             "  IF (cond) RETURN",
             "  10 RETURN",
             "  CALL stop_clock('cegterg')",
@@ -99,7 +99,7 @@ def check_patch_zgemm_idempotent() -> None:
         assert "qecann_add_vuspsi_k" in first[0]
         assert "qecann_calbec_k" in first[1]
         assert "CALL qzgmm(" in first[2]
-        assert "CALL ZGEMM('C', 'N', nbase, nbase, npw, (1.D0,0.D0), spsi" in first[2]
+        assert "CALL ZGEMM('C', 'N', nbase, nbase, npw, (1.D0,0.D0), spsi(1,1)" in first[2]
         assert first[2].count("CALL qzeth(1.0d0)") >= 4, f"Missing qzeth resets:\n{first[2]}"
         assert "CALL qzgmm('C','N', nstart, my_n, kdim, (1.D0,0.D0), psi, kdmx, aux, kdmx, (0.D0,0.D0), hc" in first[3]
         assert "CALL ZGEMM('C','N', nstart, my_n, kdim, (1.D0,0.D0), psi, kdmx, aux, kdmx, (0.D0,0.D0), sc" in first[3]
