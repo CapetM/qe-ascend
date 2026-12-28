@@ -4,6 +4,7 @@ to offload large ZGEMM calls to Ascend 910C Cube Cores via libqecann_vloc.so.
 Supports QECANN_ZGEMM=0 at runtime for instant CPU fallback."""
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -108,7 +109,55 @@ def patch_becmod(qe_root: Path) -> None:
     print(f"Patched {f90} (calbec_k -> qecann_calbec_k)")
 
 
+def patch_cegterg(qe_root: Path) -> None:
+    f90 = qe_root / "KS_Solvers" / "Davidson" / "cegterg.f90"
+    bak = qe_root / "KS_Solvers" / "Davidson" / "cegterg.f90.bak"
+    if not bak.exists():
+        shutil.copy2(f90, bak)
+        print(f"Backed up {f90} -> {bak}")
+    src = bak.read_text(encoding="utf-8")
+
+    src, count = re.subn(r"\bCALL\s+ZGEMM\s*\(", "CALL qzgmm(", src, flags=re.IGNORECASE)
+    assert count > 0, "Could not find any CALL ZGEMM in cegterg.f90!"
+
+    proxy_sub = """
+!-----------------------------------------------------------------------
+SUBROUTINE qzgmm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+  USE, INTRINSIC :: iso_c_binding, ONLY : c_int, c_int32_t, c_double
+  IMPLICIT NONE
+  CHARACTER(LEN=1), INTENT(IN) :: transa, transb
+  INTEGER, INTENT(IN) :: m, n, k, lda, ldb, ldc
+  COMPLEX(KIND=8), INTENT(IN) :: alpha, beta
+  COMPLEX(KIND=8), INTENT(IN) :: a(*), b(*)
+  COMPLEX(KIND=8), INTENT(INOUT) :: c(*)
+  INTERFACE
+     FUNCTION qecann_zgemm_ceg(ta, tb, m_i, n_i, k_i, ar, ai, a_dp, lda_i, &
+          b_dp, ldb_i, br, bi, c_dp, ldc_i) BIND(C, name="qecann_zgemm_ceg") RESULT(rc)
+       IMPORT :: c_int, c_int32_t, c_double
+       INTEGER(c_int32_t), VALUE :: ta, tb, m_i, n_i, k_i, lda_i, ldb_i, ldc_i
+       REAL(c_double), VALUE :: ar, ai, br, bi
+       COMPLEX(c_double), INTENT(IN) :: a_dp(*), b_dp(*)
+       COMPLEX(c_double), INTENT(INOUT) :: c_dp(*)
+       INTEGER(c_int) :: rc
+     END FUNCTION qecann_zgemm_ceg
+  END INTERFACE
+  INTEGER(c_int) :: rc
+  rc = qecann_zgemm_ceg( INT(IACHAR(transa), c_int32_t), INT(IACHAR(transb), c_int32_t), &
+       INT(m, c_int32_t), INT(n, c_int32_t), INT(k, c_int32_t), &
+       REAL(alpha, c_double), AIMAG(alpha), a, INT(lda, c_int32_t), &
+       b, INT(ldb, c_int32_t), REAL(beta, c_double), AIMAG(beta), c, INT(ldc, c_int32_t) )
+  IF ( rc /= 0_c_int ) THEN
+     CALL ZGEMM( transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc )
+  ENDIF
+END SUBROUTINE qzgmm
+"""
+    src = src.rstrip() + "\n" + proxy_sub
+    f90.write_text(src, encoding="utf-8")
+    print(f"Patched {f90} ({count} CALL ZGEMM sites -> qzgmm)")
+
+
 if __name__ == "__main__":
     qe_root = resolve_qe_root()
     patch_add_vuspsi(qe_root)
     patch_becmod(qe_root)
+    patch_cegterg(qe_root)

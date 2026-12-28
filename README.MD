@@ -4,7 +4,7 @@
 
 **更新日期：** 2026-12-28  
 **目标平台：** Ascend 910C（`Ascend910_9362` / `dav-2201`，双 Die，各 `64 GiB HBM`；Host：`40` 单线程物理核 / 1 socket / 1 NUMA，`240 GiB` RAM，CANN `9.0.0`）  
-**软件栈：** Quantum ESPRESSO `7.3.1`（`pw.x`）+ `libqecann_vloc.so`（四核融合卸载：`vloc_psi_k` + `sum_band_k` + `calbec_k` + `add_vuspsi_k`）
+**软件栈：** Quantum ESPRESSO `7.3.1`（`pw.x`）+ `libqecann_vloc.so`（五算子融合卸载：`vloc_psi_k` + `sum_band_k` + `calbec_k` + `add_vuspsi_k` + `cegterg ZGEMM`）
 
 ---
 
@@ -12,12 +12,13 @@
 
 * **精度与收敛门禁（全量通过）**
   * 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，240 个力分量）逐原子力最大偏差 **`max_{i,α} |F_NPU - F_CPU| = 4.20e-07 Ry/bohr`**（低于 `pw.x` 6 位小数打印分辨率 `5e-7`）；应力 `|Δσ| < 1e-8 Ry/bohr³`，压强 `|ΔP| < 0.01 kbar`。
-  * `4 / 16 / 32 / 64` 原子总能量差稳定收敛在 **`-3.49 ~ -6.0 µeV/atom`**，SCF 收敛步数与 CPU FFTW3 完全一致，`fftw` 调用归零；同输入连续 3 次运行总能量逐位一致。
-* **真实 40 核纯 MPI CPU 天花板 vs 910C（16 → 32 → 64 原子演进）**
+  * `4 / 16 / 32 / 64 / 128` 原子总能量差稳定收敛在 **`-2.34 ~ -6.0 µeV/atom`**（128 原子五算子全开 **`-2.34 µeV/atom`**），`fftw` 调用归零；同输入连续 3 次运行总能量逐位一致。
+* **真实 40 核纯 MPI CPU 天花板 vs 910C（16 → 32 → 64 → 128 原子演进）**
   * 在 `40` 单线程物理核上，纯 MPI（`OMP=1`）远快于混合 OpenMP（16 原子 `4×10 = 173.02s` → `4×4 = 14.97s` → **`32×1 = 2.69s`**）。
   * **16 原子（`bench_c_s16_fs.in`）**：`4×4` 910C（`4.79s` 含 `~1.5s` 冷启动）慢于 `32×1` CPU（`2.69s`），同 rank（`4×1 = 11.08s`）下 **`2.31×`**。
   * **32 原子（`bench_c_super32.in`）**：`4×4` 910C（`OPENBLAS=8`，`8.40s` 含冷启动）正式反超 `32×1` CPU（`9.34s`，**`1.11×` `PWSCF`**），`electrons` **`1.43×`（`5.63s vs 8.06s`）**。
-  * **64 原子（`bench_c_super64.in`，四合一卸载）**：`calbec` **`3.13×`**（`1.66s → 0.53s`）、`add_vuspsi` **`3.75×`**（`1.50s → 0.40s`，`vkb` 缓存命中率 **`96.9%`**）；对比 `32×1` 最优 CPU，**`c_bands` 墙钟 `1.45×`（`12.42s vs 18.03s`）**、**`electrons` 墙钟 `1.19×`（`18.23s vs 21.66s`）**、`vloc_psi` 稳态 **`3.15×`**（`43.3 vs 136 ms/call`）。
+  * **64 原子（`bench_c_super64.in`，五算子全卸载 + `QECANN_MAX_BATCH=160`）**：对比 `32×1` 最优 CPU，**`c_bands` `2.02×`（`8.94s vs 18.03s`）**、**`electrons` `1.49×`（`14.54s vs 21.66s`）**、**`PWSCF` 含冷启动 `1.26×`（`19.66s vs 24.85s`）**。
+  * **128 原子（`bench_c_super128.in`，`512 e⁻`, `nbnd=320`, `grid=96×96×120`）**：对比 `32×1` 最优 CPU，**`PWSCF` 含冷启动 `2.30×`（`74.67s vs 171.56s`）**、**`electrons` `2.66×`（单步归一化 `2.42×`）**、**`c_bands` `3.37×`（单步 `3.06×`）**、**`vloc_psi` `3.29×`**、**`add_vuspsi` `5.82×`**、**`calbec` `9.73×`**（`vkb` 缓存命中 **`97.6%`**）。
 
 ---
 
@@ -46,24 +47,37 @@
 | **`vloc_psi`** (CPU / WALL) | `37.51s / 9.27s` | **`3.08s / 3.20s`** *(57 calls)* | **`2.67s / 2.72s`** *(50 calls)* | **`1.18×` WALL**（稳态 **`17.68 vs 56.1 ms/call` = `3.17×`**） |
 | **`sum_band`** (9 次, CPU / WALL) | `6.04s / 1.58s` | **`0.70s / 0.73s`** | **`1.45s / 0.70s`** | **`1.04×` WALL** |
 
-### 1.3 64 原子石墨超胞 `bench_c_super64.in`（`4×4×1`，`256 e⁻`, `nbnd=160`, `grid=(90,90,60)`，四核全卸载）
+### 1.3 64 原子石墨超胞 `bench_c_super64.in`（`4×4×1`，`256 e⁻`, `nbnd=160`, `grid=(96,96,60)`，五算子演进）
 
-| 指标 | **CPU `32×1` *(40 核最优)*** | 910C (`ZGEMM=0`) | **910C 四合一 (`ZGEMM=1`)** | **对比效果** |
+| 指标 | **CPU `32×1` *(40 核最优)*** | 910C 四合一 + `maxBatch=160` | **910C 五算子 (+`cegterg`)** | **五算子 vs `32×1`** |
 | --- | ---: | ---: | ---: | :--- |
-| `! total energy` | `-734.29247304 Ry` | `-734.29248896 Ry` | **`-734.29248944 Ry`** | 差 `-1.64e-5 Ry`（**`-3.49 µeV/atom`**） |
-| **`c_bands`** WALL | `18.03s` | `14.59s` | **`12.42s`** | 对 `32×1` **`1.45×`** |
-| **`electrons`** WALL | `21.66s` | `20.26s` | **`18.23s`** | 对 `32×1` **`1.19×`** |
-| **`calbec`** (CPU / WALL) | `1.36s / 1.37s` | `12.94s / 1.66s` | **`1.44s / 0.53s`** | NPU 卸载 **`3.13×`** WALL（对 `32×1` **`2.58×`**） |
-| **`add_vuspsi`** (CPU / WALL) | `1.33s / 1.34s` | `11.71s / 1.50s` | **`1.39s / 0.40s`** | NPU 卸载 **`3.75×`** WALL（对 `32×1` **`3.35×`**） |
-| **`vloc_psi`** WALL / 稳态 | `8.31s` (`136 ms/call`) | `7.16s` (`44.2 ms`) | `7.90s` (**`43.3 ms/call`**) | 稳态 **`3.15×`**（`vkb` 缓存命中 **`96.9%`**） |
-| `PWSCF` WALL *(含一次性冷启动)* | **`24.85s`** | `27.92s` | `26.16s` | `init_run` 冷启动+锁页分配占 `7.93s` |
+| `! total energy` | `-734.29247304 Ry` | `-734.29248944 Ry` | **`-734.29249061 Ry`** | 差 `-1.76e-5 Ry`（**`-3.74 µeV/atom`**，9 步收敛） |
+| **`c_bands`** WALL | `18.03s` | `12.36s` | **`8.94s`** | **`2.02×`**（Davidson CPU 时间 `62.8s → 27.6s`） |
+| **`electrons`** WALL | `21.66s` | `17.95s` | **`14.54s`** | **`1.49×`** |
+| **`PWSCF`** WALL *(含冷启动)* | `24.85s` | `22.98s` | **`19.66s`** | **`1.26×`**（`init_run` 仅 `4.89s`） |
+| **`vloc_psi`** WALL | `8.31s` | `5.11s` | **`5.28s`** | **`1.57×`**（`maxBatch=160` 砍掉 `wfcinit` 锁页尖峰） |
+| **`calbec`** WALL | `1.37s` | `0.33s` | **`0.37s`** | **`3.70×`**（`vkb` 缓存命中 **`96.9%`**） |
+| **`add_vuspsi`** WALL | `1.34s` | `0.36s` | **`0.41s`** | **`3.27×`**（`vkb` 缓存命中 **`96.9%`**） |
 
 * **单独验证 `qecann_zgemm` 精度**：纯 CPU FP64（`-734.29247304 Ry`）vs 仅卸载 `calbec + add_vuspsi`（`-734.29247283 Ry`），总能量仅差 **`+2.1e-7 Ry`（`0.045 µeV/atom`）**。
 * **Roofline 与负优化排坑实测（32 原子）**：
   * `bench_ct_120.cpp`（`M=583200, N=120`）：单 Die 稠密 `dense 120` 仅 **`1.355 ms`**（有效 **`49.6 TFLOPS` FP32**），而纯 ACL 拼接版 2D Cooley-Tukey（`12×10 / 15×8 / 20×6`）因 4 次 `aclnnPermute` HBM 往返退化至 `32.4–36.1 ms`（慢 `24×`），故 `N ≤ 120` 坚持稠密 `aclnnMm`。
   * `QECANN_CHUNKS=2 / 4` 多流切分在双 Die 2 ranks/die 下反而略慢于 `chunks=1`（`21.0 / 18.8 vs 18.1 ms`），因进程级并行已自动重叠 PCIe 与计算。
 
-### 1.4 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，`z: 0.750 → 0.765`）
+### 1.4 128 原子石墨超胞 `bench_c_super128.in`（`4×4×2`，`512 e⁻`, `nbnd=320`, `grid=(96,96,120)`，五算子全卸载）
+
+| 指标 | **CPU `32×1` *(40 核最优)*** | **910C 五算子 (`4×4`, `OB=8`)** | **对 `32×1` 加速比** |
+| --- | ---: | ---: | :--- |
+| `! total energy` | `-1468.58778355 Ry` *(11 步)* | **`-1468.58780558 Ry`** *(10 步)* | 差 `-2.20e-5 Ry`（**`-2.34 µeV/atom`**） |
+| **`PWSCF`** WALL *(含冷启动)* | `171.56s` (`2m51.56s`) | **`74.67s`** (`1m14.67s`) | **`2.30×`**（`init_run` `16.06s vs 17.08s`） |
+| **`electrons`** WALL | `153.84s` (`13.99s/步`) | **`57.85s`** (`5.79s/步`) | **`2.66×`**（单步归一化 **`2.42×`**） |
+| **`c_bands`** WALL | `136.55s` (`12.41s/步`) | **`40.51s`** (`4.05s/步`) | **`3.37×`**（单步归一化 **`3.06×`**） |
+| **`vloc_psi`** WALL | `48.45s` *(67 calls)* | **`14.71s`** *(65 calls)* | **`3.29×`**（单次 **`3.20×`**） |
+| **`calbec`** WALL | `12.65s` *(67 calls)* | **`1.30s`** *(65 calls)* | **`9.73×`**（`vkb` 缓存命中 **`97.6%`**） |
+| **`add_vuspsi`** WALL | `12.39s` *(67 calls)* | **`2.13s`** *(65 calls)* | **`5.82×`**（`vkb` 缓存命中 **`97.6%`**） |
+| **`cdiaghg` / `sum_band`** WALL | `15.10s / 12.77s` | **`6.24s / 10.14s`** | **`2.42×` / `1.26×`** |
+
+### 1.5 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，`z: 0.750 → 0.765`）
 
 | 步数 | `ΔE` (`Ry`) | `Total force` (`CPU / 910C`) | `max_{i,α} \|ΔF\|` (`Ry/bohr`) | `P` (`kbar`) |
 | --- | ---: | ---: | ---: | ---: |
@@ -109,18 +123,22 @@
 qe-ascend/
 ├── README.MD                        # 本手册（纯 QE 主线）
 └── qe_bridge/
-    ├── benches/                     # 4 个基准输入文件
+    ├── benches/                     # 6 个基准输入文件
     │   ├── bench_c_dense.in         # 4 原子石墨 (24×24×60)
     │   ├── bench_c_super16.in       # 16 原子石墨 (45×45×60)
     │   ├── bench_c_s16_relax.in     # 16 原子 5 步 BFGS relax
-    │   └── bench_c_super32.in       # 32 原子石墨 (45×45×120)
+    │   ├── bench_c_super32.in       # 32 原子石墨 (45×45×120)
+    │   ├── bench_c_super64.in       # 64 原子石墨 (96×96×60)
+    │   └── bench_c_super128.in      # 128 原子石墨 (96×96×120)
     └── fft/                         # 卸载核心源码与补丁
         ├── CMakeLists.txt
-        ├── qecann_vloc.cpp          # 双Die + v_r缓存 + 11-op vloc_psi + 6-op sum_band
-        ├── patch_qe_vloc_sparse.py  # 零中转直写补丁（当前主用）
+        ├── qecann_vloc.cpp          # 双Die + v_r/vkb缓存 + 11-op vloc_psi + 6-op sum_band + calbec/add_vuspsi/cegterg ZGEMM
+        ├── patch_qe_vloc_sparse.py  # vloc_psi_k 零中转直写补丁
         ├── patch_qe_sumband.py      # sum_band_k 卸载补丁
+        ├── patch_qe_zgemm.py        # calbec_k + add_vuspsi_k + cegterg ZGEMM 补丁
         ├── patch_qe_vloc.py         # 旧版非 sparse 补丁（留档）
         ├── qecann_fft.asc           # V1 Vector Core 对比基线（留档）
+        ├── bench_ct_120.cpp         # N=120 稠密 vs 2D Cooley-Tukey Roofline 微基准
         ├── bench_dft_cube.cpp       # 1D/3D Cube DFT 微基准
         ├── bench_fft_vloc.cpp       # vloc_mul 微基准
         └── bench_vloc_3d_cube.cpp   # 12 带端到端 3D vloc_psi 微基准
@@ -146,10 +164,11 @@ g++ -O3 -shared -fPIC -fopenmp qecann_vloc.cpp -o build/libqecann_vloc.so \
 ```
 
 ### 4.3 给 QE 7.3.1 打补丁并链接 `pw.x`
-两个补丁脚本均支持命令行传参或环境变量 `$QE_ROOT` 指定 QE 源码根目录：
+三个补丁脚本均支持命令行传参或环境变量 `$QE_ROOT` 指定 QE 源码根目录：
 ```bash
 python3 qe_bridge/fft/patch_qe_vloc_sparse.py /path/to/q-e
 python3 qe_bridge/fft/patch_qe_sumband.py /path/to/q-e
+python3 qe_bridge/fft/patch_qe_zgemm.py /path/to/q-e
 # 在 q-e/make.inc 的 LIBS 中追加：
 # -L/path/to/qe_bridge/fft/build -lqecann_vloc -Wl,-rpath,/path/to/qe_bridge/fft/build -fopenmp
 cd /path/to/q-e && make pw -j32

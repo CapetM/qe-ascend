@@ -4,7 +4,7 @@
 
 [中文 README](README.MD) | [License: MIT](LICENSE)
 
-> This repository provides an experimental Ascend CANN offload library (`libqecann_vloc.so`) and minimal patch scripts for Quantum ESPRESSO `7.3.1`. Both `vloc_psi_k` and `sum_band_k` are moved completely off CPU FFTW3 (`fftw` calls reduced to `0`) onto dual-die **Ascend 910C (`Ascend910_9362` / `dav-2201`)** Cube Cores via 5D fused block-matrix multiplication (`aclnnMm`).
+> This repository provides an experimental Ascend CANN offload library (`libqecann_vloc.so`) and minimal patch scripts for Quantum ESPRESSO `7.3.1`. Five hot kernels—`vloc_psi_k`, `sum_band_k`, `calbec_k`, `add_vuspsi_k`, and Davidson `cegterg` `ZGEMM`—are offloaded onto dual-die **Ascend 910C (`Ascend910_9362` / `dav-2201`)** Cube Cores via 5D fused block-matrix multiplication (`aclnnMm`), reducing CPU `fftw` calls to **`0`**.
 
 ---
 
@@ -13,7 +13,7 @@
 All benchmarks compare the patched `pw.x` on **1× Ascend 910C (dual-die, 2×64 GiB HBM)** against an unpatched **`pw_cpu.x` (FFTW3)** on the same **40-core single-socket ARM host** (`CANN 9.0.0`, `QE 7.3.1`).
 
 ### 1. Physical Accuracy & Convergence Parity
-* **Energy difference (`4 / 16 / 32` atoms):** `-4.6` to `-6.0 µeV/atom`, identical SCF step counts, `fftw` calls = **`0`**.
+* **Energy difference (`4 / 16 / 32 / 64 / 128` atoms):** `-2.34` to `-6.0 µeV/atom` (128-atom 5-kernel: **`-2.34 µeV/atom`**), `fftw` calls = **`0`**.
 * **Per-atom forces (16-atom 5-step BFGS `relax`, 240 components):** **`max_{i,α} |F_NPU - F_CPU| = 4.20e-07 Ry/bohr`** (below QE's 6-decimal printing resolution floor of `5e-7`).
 * **Stress & pressure:** `|Δσ| < 1e-8 Ry/bohr³`, `|ΔP| < 0.01 kbar`.
 
@@ -26,10 +26,13 @@ A full CPU thread sweep revealed severe OpenMP contention in `pw_cpu.x`: **pure 
 | --- | ---: | ---: | ---: |
 | **16 atoms (`bench_c_s16_fs.in`)** `PWSCF` | **`2.69s`** | `4.79s` *(incl. `~1.5s` cold start)* | `0.56×` *(equal-rank `4×1=11.08s` → `2.31×`)* |
 | **32 atoms (`bench_c_super32.in`)** `PWSCF` / `electrons` | `9.34s` / `8.06s` | **`8.40s` / `5.63s`** | **`1.11×` / `1.43×`** |
-| **64 atoms (`bench_c_super64.in`, 4-kernel)** `c_bands` / `electrons` | `18.03s` / `21.66s` | **`12.42s` / `18.23s`** | **`1.45×` / `1.19×`** |
-| **64 atoms** `calbec` / `add_vuspsi` (Cube `ZGEMM`) | `1.37s` / `1.34s` | **`0.53s` / `0.40s`** | **`2.58×` / `3.35×`** *(vs `ZGEMM=0`: `3.13×` / `3.75×`)* |
+| **64 atoms (`bench_c_super64.in`, 5-kernel)** `PWSCF` / `electrons` / `c_bands` | `24.85s` / `21.66s` / `18.03s` | **`19.66s` / `14.54s` / `8.94s`** | **`1.26×` / `1.49×` / `2.02×`** |
+| **128 atoms (`bench_c_super128.in`, 5-kernel)** `PWSCF` *(incl. cold start)* | `171.56s` | **`74.67s`** | **`2.30×`** |
+| **128 atoms (5-kernel)** `electrons` / `c_bands` | `153.84s` / `136.55s` | **`57.85s` / `40.51s`** | **`2.66×` / `3.37×`** *(per-iter: `2.42×` / `3.06×`)* |
+| **128 atoms (5-kernel)** `vloc_psi` / `add_vuspsi` / `calbec` | `48.45s` / `12.39s` / `12.65s` | **`14.71s` / `2.13s` / `1.30s`** | **`3.29×` / `5.82×` / `9.73×`** |
 
-* **64-atom accuracy (`-734.29248944 vs -734.29247304 Ry`):** `-3.49 µeV/atom` (isolated `calbec + add_vuspsi` FP32 error is only `+2.1e-7 Ry = 0.045 µeV/atom`, `vkb` HBM cache hit rate `96.9%`).
+* **128-atom accuracy (`-1468.58780558 vs -1468.58778355 Ry`):** **`-2.34 µeV/atom`** (`vkb` HBM cache hit rate **`97.6%`**; `QECANN_MAX_BATCH=160` tiles both `vloc_psi` and `sum_band`).
+* **64-atom accuracy (`-734.29249061 vs -734.29247304 Ry`, 9 SCF iters):** **`-3.74 µeV/atom`** (isolated `calbec + add_vuspsi` FP32 error is `+2.1e-7 Ry = 0.045 µeV/atom`).
 * **Roofline verification (`bench_ct_120.cpp`):** single-die dense `N=120` runs in **`1.355 ms` (`49.6 TFLOPS` FP32)**, outperforming pure-ACL 2D Cooley-Tukey (`32.4–36.1 ms`) by `24×` due to HBM permute traffic.
 
 ![32-Atom Crossover & Hotspot Migration](docs/figs/scaling_hotspot.svg)
@@ -53,10 +56,11 @@ g++ -O3 -shared -fPIC -fopenmp qecann_vloc.cpp -o build/libqecann_vloc.so \
 ```
 
 ### 2. Patch Quantum ESPRESSO `7.3.1` and Link `pw.x`
-Both patch scripts accept the QE root path via CLI argument or `$QE_ROOT`:
+All three patch scripts accept the QE root path via CLI argument or `$QE_ROOT`:
 ```bash
 python3 qe_bridge/fft/patch_qe_vloc_sparse.py /path/to/q-e
 python3 qe_bridge/fft/patch_qe_sumband.py /path/to/q-e
+python3 qe_bridge/fft/patch_qe_zgemm.py /path/to/q-e
 # Append to q-e/make.inc LIBS:
 # -L/path/to/qe_bridge/fft/build -lqecann_vloc -Wl,-rpath,/path/to/qe_bridge/fft/build -fopenmp
 cd /path/to/q-e && make pw -j32
@@ -75,10 +79,9 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ./bin/pw_cpu.x -nk 8 -in 
 ---
 
 ## Current Limitations & Roadmap
-1. **2D Cooley-Tukey FFT decomposition** to remove the $O(N^2)$ scaling of dense `aclnnMm` on large grids (`z ≥ 120`).
-2. **`qecann_zgemm` offload** for `calbec`, `add_vuspsi`, and `cdiaghg` (already `17.2%` of `electrons` at 32 atoms).
-3. **Multi-stream H2D / Compute / D2H overlap** to hide the `38.6%` steady-state PCIe transfer share.
-4. **Larger real-world systems** (`64–200+` atoms, multi-step `relax` / AIMD) plus charge-density `max|Δρ|` and run-to-run determinism checks.
+1. **Fused AscendC 2D Cooley-Tukey kernel** (on-chip UB transpose) for very large grids (`N ≥ 160`), avoiding the HBM permute overhead measured in `bench_ct_120.cpp`.
+2. **Subspace eigensolver (`cdiaghg`) & charge-mixing** offload to further reduce the remaining CPU fraction inside `electrons`.
+3. **100–200+ atom real-world systems** (catalysis slabs, multi-step `relax` / AIMD) to characterize HBM scaling up to `2×64 GiB`.
 
 ## License
 Code and patch scripts in this repository are released under the [MIT License](LICENSE). Upstream Quantum ESPRESSO `7.3.1` is distributed separately under GPLv2.

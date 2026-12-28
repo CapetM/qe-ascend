@@ -127,16 +127,28 @@ struct VlocState {
     void *dT1 = nullptr, *dT2 = nullptr;
     void *dVraw = nullptr, *dVperm = nullptr;
 
-    // ZGEMM (calbec_k / add_vuspsi_k) buffers & vkb cache
-    uint64_t cbCalls = 0, cbHits = 0, avCalls = 0, avHits = 0;
-    double cbTotMs = 0.0, avTotMs = 0.0;
+    // ZGEMM (calbec_k / add_vuspsi_k / cegterg) buffers & vkb cache
+    uint64_t cbCalls = 0, cbHits = 0, avCalls = 0, avHits = 0, cegCalls = 0;
+    double cbTotMs = 0.0, avTotMs = 0.0, cegTotMs = 0.0;
     int64_t cVkbN = 0, cVkbK = 0;
     bool vkbCValid = false, vkbNValid = false;
     std::vector<double> vkbSigC, vkbSigN;
-    size_t capVkbC = 0, capVkbN = 0, capZgA = 0, capZgC = 0;
-    float *hZgA = nullptr, *hZgC = nullptr, *hVkbTmp = nullptr;
+    size_t capVkbC = 0, capVkbN = 0, capZgA = 0, capZgB = 0, capZgC = 0;
+    float *hZgA = nullptr, *hZgB = nullptr, *hZgC = nullptr, *hVkbTmp = nullptr;
     size_t capVkbTmp = 0;
-    void *dVkbC = nullptr, *dVkbN = nullptr, *dZgA = nullptr, *dZgC = nullptr;
+    void *dVkbC = nullptr, *dVkbN = nullptr, *dZgA = nullptr, *dZgB = nullptr, *dZgC = nullptr;
+
+    int ensureZgB(size_t needB)
+    {
+        if (needB <= capZgB) return 0;
+        if (hZgB) aclrtFreeHost(hZgB);
+        if (dZgB) aclrtFree(dZgB);
+        size_t b = needB * sizeof(float);
+        CHECK_ACL(aclrtMallocHost(reinterpret_cast<void **>(&hZgB), b));
+        CHECK_ACL(aclrtMalloc(&dZgB, b, ACL_MEM_MALLOC_HUGE_FIRST));
+        capZgB = needB;
+        return 0;
+    }
 
     int ensureZgBufs(size_t needA, size_t needC)
     {
@@ -502,12 +514,14 @@ void print_summary_atexit()
                   << " avg_tot_ms=" << (g_vloc.steadyCalls ? g_vloc.steadyTotMs / g_vloc.steadyCalls : 0.0)
                   << std::endl;
     }
-    if (g_vloc.cbCalls > 0 || g_vloc.avCalls > 0) {
+    if (g_vloc.cbCalls > 0 || g_vloc.avCalls > 0 || g_vloc.cegCalls > 0) {
         std::cout << "[QECANN-ZGEMM-SUMMARY] dev=" << g_vloc.devId
                   << " cb_calls=" << g_vloc.cbCalls << " cb_hits=" << g_vloc.cbHits
                   << " avg_cb_ms=" << (g_vloc.cbCalls ? g_vloc.cbTotMs / g_vloc.cbCalls : 0.0)
                   << " av_calls=" << g_vloc.avCalls << " av_hits=" << g_vloc.avHits
                   << " avg_av_ms=" << (g_vloc.avCalls ? g_vloc.avTotMs / g_vloc.avCalls : 0.0)
+                  << " ceg_calls=" << g_vloc.cegCalls
+                  << " avg_ceg_ms=" << (g_vloc.cegCalls ? g_vloc.cegTotMs / g_vloc.cegCalls : 0.0)
                   << std::endl;
     }
 }
@@ -664,6 +678,24 @@ int qecann_sum_band_3d(
     double *rho_r)
 {
     if (m <= 0 || nr1 <= 0 || nr2 <= 0 || nr3 <= 0) return 0;
+
+    // Tile large batches to cap pinned host/HBM allocation on 64-128+ atom grids
+    const char *mbEnv = std::getenv("QECANN_MAX_BATCH");
+    int32_t maxB = mbEnv ? std::atoi(mbEnv) : 160;
+    size_t n3dCheck = static_cast<size_t>(nr1) * static_cast<size_t>(nr2) * static_cast<size_t>(nr3);
+    if (maxB > 0 && n3dCheck > 200000 && m > maxB) {
+        for (int32_t off = 0; off < m; off += maxB) {
+            int32_t cnt = std::min(maxB, m - off);
+            int rc = qecann_sum_band_3d(
+                cnt, nr1, nr2, nr3,
+                in_re + static_cast<size_t>(off) * n3dCheck,
+                in_im + static_cast<size_t>(off) * n3dCheck,
+                wg + off, rho_r);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
     std::lock_guard<std::mutex> lk(g_vloc.mu);
     if (g_vloc.init() != 0) return -1;
 
@@ -704,15 +736,15 @@ int qecann_sum_band_3d(
     CHECK_ACL(aclrtMemcpyAsync(g_vloc.hBlkOut, blkBytes, g_vloc.dBlkA, blkBytes, ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
     CHECK_ACL(aclrtSynchronizeStream(g_vloc.stream));
 
-    for (int64_t b = 0; b < B; ++b) {
-        double w = wg[b];
-        if (w == 0.0) continue;
-        const float *oblk = g_vloc.hBlkOut + static_cast<size_t>(b) * blkPerBand;
-        #pragma omp parallel for schedule(static)
-        for (size_t r = 0; r < rowsPerBand; ++r) {
-            const float *re = oblk + r * 2 * d3s;
+    // Single OpenMP region keeping rho_r row hot in L1 across all bands
+    #pragma omp parallel for schedule(static)
+    for (size_t r = 0; r < rowsPerBand; ++r) {
+        double *dst = rho_r + r * d3s;
+        for (int64_t b = 0; b < B; ++b) {
+            double w = wg[b];
+            if (w == 0.0) continue;
+            const float *re = g_vloc.hBlkOut + static_cast<size_t>(b) * blkPerBand + r * 2 * d3s;
             const float *im = re + d3s;
-            double *dst = rho_r + r * d3s;
             for (size_t c = 0; c < d3s; ++c) {
                 double xr = static_cast<double>(re[c]);
                 double xi = static_cast<double>(im[c]);
@@ -737,6 +769,26 @@ int qecann_vloc_psi_3d_sparse(
     double *hpsi_interleaved)
 {
     if (m <= 0 || n <= 0 || nr1 <= 0 || nr2 <= 0 || nr3 <= 0) return 0;
+
+    // Cap per-call batch size on large grids so one-time wfcinit (e.g. m=576 on 96x96x60)
+    // does not allocate multi-GB pinned host/HBM buffers and waste seconds in aclrtMallocHost.
+    const char *mbEnv = std::getenv("QECANN_MAX_BATCH");
+    int32_t maxB = mbEnv ? std::atoi(mbEnv) : 160;
+    size_t n3dCheck = static_cast<size_t>(nr1) * static_cast<size_t>(nr2) * static_cast<size_t>(nr3);
+    if (maxB > 0 && n3dCheck > 200000 && m > maxB) {
+        const size_t stridePsi = static_cast<size_t>(lda) * 2;
+        for (int32_t off = 0; off < m; off += maxB) {
+            int32_t cnt = std::min(maxB, m - off);
+            int rc = qecann_vloc_psi_3d_sparse(
+                lda, n, cnt, nr1, nr2, nr3, igk, nl,
+                psi_interleaved + static_cast<size_t>(off) * stridePsi,
+                v_r_dp,
+                hpsi_interleaved + static_cast<size_t>(off) * stridePsi);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
     std::lock_guard<std::mutex> lk(g_vloc.mu);
     if (g_vloc.init() != 0) return -1;
 
@@ -1136,6 +1188,135 @@ int qecann_add_vuspsi_k(
     auto t1 = std::chrono::steady_clock::now();
     g_vloc.avCalls++;
     g_vloc.avTotMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return 0;
+}
+
+// Offloads large Davidson (cegterg) ZGEMM calls:
+//   C(m, n) = alpha * op(A) * op(B) + beta * C(m, n)
+// Supports transa in {'C','N'}, transb == 'N', alpha == (1,0), beta in {(0,0),(1,0)}.
+// Uses dedicated dZgB/hZgB buffers so vkb HBM caches (dVkbC/dVkbN) remain untouched.
+// Returns 0 on NPU success, >0 to fall back to CPU ZGEMM, <0 on ACL error.
+int qecann_zgemm_ceg(
+    int32_t ta, int32_t tb,
+    int32_t m_i, int32_t n_i, int32_t k_i,
+    double ar, double ai,
+    const double *a_dp, int32_t lda_i,
+    const double *b_dp, int32_t ldb_i,
+    double br, double bi,
+    double *c_dp, int32_t ldc_i)
+{
+    if (!zgemm_enabled()) return 1;
+    const char *cegEnv = std::getenv("QECANN_CEGTERG_ZGEMM");
+    if (cegEnv && cegEnv[0] == '0') return 1;
+
+    char ca = static_cast<char>(ta >= 'a' && ta <= 'z' ? ta - 32 : ta);
+    char cb = static_cast<char>(tb >= 'a' && tb <= 'z' ? tb - 32 : tb);
+    if ((ca != 'C' && ca != 'N') || cb != 'N') return 1;
+    if (ar != 1.0 || ai != 0.0) return 1;
+    bool betaOne = (br == 1.0 && bi == 0.0);
+    bool betaZero = (br == 0.0 && bi == 0.0);
+    if (!betaOne && !betaZero) return 1;
+
+    if (m_i < 16 || n_i < 16 || k_i < 16) return 1;
+    const char *minEnv = std::getenv("QECANN_CEGTERG_MIN_MNK");
+    int64_t minMnk = minEnv ? std::atoll(minEnv) : 50000000LL;
+    int64_t M = m_i, N = n_i, K = k_i;
+    if (M * N * K < minMnk) return 1;
+
+    std::lock_guard<std::mutex> lk(g_vloc.mu);
+    if (g_vloc.init() != 0) return 1;
+
+    auto t0 = std::chrono::steady_clock::now();
+    int64_t lda = lda_i, ldb = ldb_i, ldc = ldc_i;
+    // Row-major Cube Core mapping: X[N, 2*K] * Y[2*K, 2*M] = Z[N, 2*M]
+    size_t xElems = static_cast<size_t>(N) * static_cast<size_t>(2 * K);
+    size_t yElems = static_cast<size_t>(2 * K) * static_cast<size_t>(2 * M);
+    size_t zElems = static_cast<size_t>(N) * static_cast<size_t>(2 * M);
+    if (g_vloc.ensureZgBufs(xElems, zElems) != 0) return -2;
+    if (g_vloc.ensureZgB(yElems) != 0) return -2;
+
+    // Pack X = [B_re^T, B_im^T] of shape [N, 2*K]
+    const int64_t k2 = 2 * K;
+    #pragma omp parallel for schedule(static)
+    for (int64_t j = 0; j < N; ++j) {
+        float *row = g_vloc.hZgA + static_cast<size_t>(j) * k2;
+        const double *bj = b_dp + static_cast<size_t>(j * ldb) * 2;
+        for (int64_t p = 0; p < K; ++p) {
+            row[p] = static_cast<float>(bj[2 * p]);
+            row[K + p] = static_cast<float>(bj[2 * p + 1]);
+        }
+    }
+
+    // Pack Y of shape [2*K, 2*M]
+    const int64_t m2 = 2 * M;
+    float *Y = g_vloc.hZgB;
+    if (ca == 'C') {
+        // A is (K, M) col-major -> Y = [[A_re, -A_im], [A_im, A_re]]
+        #pragma omp parallel for schedule(static)
+        for (int64_t p = 0; p < K; ++p) {
+            float *rTop = Y + static_cast<size_t>(p) * m2;
+            float *rBot = Y + static_cast<size_t>(K + p) * m2;
+            for (int64_t i = 0; i < M; ++i) {
+                size_t off = static_cast<size_t>(i * lda + p) * 2;
+                float re = static_cast<float>(a_dp[off]);
+                float im = static_cast<float>(a_dp[off + 1]);
+                rTop[i] = re;
+                rTop[M + i] = -im;
+                rBot[i] = im;
+                rBot[M + i] = re;
+            }
+        }
+    } else {
+        // A is (M, K) col-major -> Y = [[A_re^T, A_im^T], [-A_im^T, A_re^T]]
+        #pragma omp parallel for schedule(static)
+        for (int64_t p = 0; p < K; ++p) {
+            float *rTop = Y + static_cast<size_t>(p) * m2;
+            float *rBot = Y + static_cast<size_t>(K + p) * m2;
+            const double *ap = a_dp + static_cast<size_t>(p * lda) * 2;
+            for (int64_t i = 0; i < M; ++i) {
+                float re = static_cast<float>(ap[2 * i]);
+                float im = static_cast<float>(ap[2 * i + 1]);
+                rTop[i] = re;
+                rTop[M + i] = im;
+                rBot[i] = -im;
+                rBot[M + i] = re;
+            }
+        }
+    }
+
+    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dZgA, xElems * sizeof(float), g_vloc.hZgA,
+                               xElems * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+    CHECK_ACL(aclrtMemcpyAsync(g_vloc.dZgB, yElems * sizeof(float), g_vloc.hZgB,
+                               yElems * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE, g_vloc.stream));
+    if (g_vloc.mm(g_vloc.dZgA, g_vloc.dZgB, g_vloc.dZgC, N, 2 * K, 2 * M) != 0) return -5;
+    CHECK_ACL(aclrtMemcpyAsync(g_vloc.hZgC, zElems * sizeof(float), g_vloc.dZgC,
+                               zElems * sizeof(float), ACL_MEMCPY_DEVICE_TO_HOST, g_vloc.stream));
+    CHECK_ACL(aclrtSynchronizeStream(g_vloc.stream));
+
+    if (betaOne) {
+        #pragma omp parallel for schedule(static)
+        for (int64_t j = 0; j < N; ++j) {
+            const float *row = g_vloc.hZgC + static_cast<size_t>(j) * m2;
+            double *cj = c_dp + static_cast<size_t>(j * ldc) * 2;
+            for (int64_t i = 0; i < M; ++i) {
+                cj[2 * i] += static_cast<double>(row[i]);
+                cj[2 * i + 1] += static_cast<double>(row[M + i]);
+            }
+        }
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int64_t j = 0; j < N; ++j) {
+            const float *row = g_vloc.hZgC + static_cast<size_t>(j) * m2;
+            double *cj = c_dp + static_cast<size_t>(j * ldc) * 2;
+            for (int64_t i = 0; i < M; ++i) {
+                cj[2 * i] = static_cast<double>(row[i]);
+                cj[2 * i + 1] = static_cast<double>(row[M + i]);
+            }
+        }
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    g_vloc.cegCalls++;
+    g_vloc.cegTotMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
     return 0;
 }
 
