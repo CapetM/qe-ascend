@@ -44,13 +44,13 @@ flowchart LR
 | System | Grid & Physics | CPU `32×1` *(Optimum)* | **910C Dual-Die (`4×4`)** | **End-to-End Speedup** | **Key Kernel Speedups** | **Accuracy (Energy / Force / Mag)** |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
 | **16-atom Graphite** (`bench_c_s16_fs.in`) | `45×45×60`, Force+Stress | `2.69 s` | `4.79 s` *(incl. cold start)* | `0.56×` *(equal-rank `2.31×`)* | `vloc_psi` steady `8.72 ms` | `-5.9 µeV/atom`, `max\|ΔF\| = 4.2e-7` |
-| **32-atom Graphite** (`bench_c_super32.in`) | `45×45×120`, NC | `9.34 s` | **`6.67 s`** | **`1.40×`** | `DataCopyPad` unaligned rows bitwise exact | `-4.6 µeV/atom` *(crossover)* |
+| **32-atom Graphite** (`bench_c_super32.in`) | `45×45×120`, NC | `9.34 s` | **`6.67 s`** | **`1.40×`** | `DataCopyPad` unaligned rows `≤1e-6 Ry` parity | `-4.6 µeV/atom` *(crossover)* |
 | **64-atom Graphite** (`bench_c_super64.in`) | `96×96×60`, NC | `24.85 s` | **`19.66 s`** | **`1.26×`** | `electrons 1.49×`, `c_bands 2.02×` | `-3.74 µeV/atom` (9-iter parity) |
 | **128-atom Graphite** (`bench_c_super128.in`) | `96×96×120`, 512 e⁻ | `171.56 s` | **`61.32 s`** | **`2.80×`** | `electrons 3.45×`, `c_bands 4.12×`, `sum_band 3.61×` | **`-2.28 µeV/atom`** (11-iter parity) |
 | **32-atom FCC Au** (`bench_au_uspp_metal32.in`) | **USPP Metal** + MV smearing | `53.24 s` | **`42.36 s`** *(measured with single-point SCF `MIN_ETHR=1e-10`)* | **`1.26×`** | `electrons 1.75×`, `c_bands 1.99×`, `vloc_psi 2.48×` | `-3.50 µeV/atom`, `dEf = 0.0 meV`, `max\|ΔF\| = 4.52e-6` |
 | **16-atom BCC Fe** (`bench_fe_spin16.in`) | **`nspin=2` Magnet**, 100 iters | `257.45 s` | **`245.55 s`** | **`1.05×`** | `vloc_psi 1.72×` (~7,000 calls, zero drift) | `+3.08 µeV/atom`, `26.11 / 27.16 μB` exact |
 | **Rh(111)+N Catalysis Slab** (`bench_rh_n_slab_relax.in`) | **Multi-species USPP Slab**, 10-step BFGS (`45×45×144`) | `364.52 s` | `555.11 s` *(small grid + USPP FP64 guard)* | `0.66×` *(crossover bound)* | `9,568` AscendC scatter calls, zero crashes | **`+0.08 µeV/atom`**, `Δ\|F\| = 3.0e-6` *(10-step cum.)* |
-| **Rh(111)-p(3×3)+N** (`bench_rh3x3_n_slab.in`) | **37-atom USPP Slab**, 545 e⁻, Forces | `258.85 s` | **`253.25 s`** *(default safe `258.76s`)* | **`1.02×`** *(default `1.00×`)* | `add_vuspsi 5.16×`, `calbec 4.06×`, `c_bands 1.20×` | **`0.00 µeV/atom`** *(8-digit exact)*, `Total force` exact |
+| **Rh(111)-p(3×3)+N** (`bench_rh3x3_n_slab.in`) | **37-atom USPP Slab**, 545 e⁻, 4 IBZ k-pts | `258.85 s` | **`253.25 s`** *(default safe `258.76s`)* | **`1.02×`** *(default `1.00×`)* | `add_vuspsi 5.16×`, `calbec 4.06×`, `c_bands 1.20×` | **`0.00 µeV/atom`** *(8-decimal print match)*, `Total force` exact |
 
 ![32-Atom Crossover & Hotspot Migration](docs/figs/scaling_hotspot.svg)
 
@@ -149,7 +149,7 @@ Microbenchmark on 128-atom batch shape (`B=160, 96×96×120 = 1.42 GB, n=18,400,
 | `aclrtMemsetAsync` (1.42 GB) + UB Row Scatter | `20.442 ms` | `2.4×` | `aclrtMemsetAsync` runs on SDMA at ~87 GB/s (`16.204 ms`); UB row scatter is only `3.859 ms` (vs `6.738 ms` direct GM scalar) |
 | **`QECANN_COMPACT=3` (40-Core Fused Zero + UB Row Scatter)** | **`5.117 ms`** | **`~10×`** | 40-core `64 KB` UB zero-fill adds only `+0.858 ms` (~1.65 TB/s HBM write); `4.717 ms` kernel + `0.378 ms` H2D, **`max_err = 0.0e+00`** on `0x3F`-filled buffer |
 
-- **Unaligned `DataCopyPad` Verification (`bench_c_super32.in`, `D3=45`, `2*D3=90`):** Bitwise-identical `-367.14616875 Ry` between `QECANN_COMPACT=1` (`6.73s`) and `QECANN_COMPACT=3` (`6.67s`), with `avg_copy_ms` dropping from `2.03–2.50 ms` to `1.10–1.55 ms`.
+- **Unaligned `DataCopyPad` Verification (`bench_c_super32.in`, `D3=45`, `2*D3=90`):** Matches within `≤ 1e-6 Ry` (accounting for OpenMP reduction order) between `QECANN_COMPACT=1` (`6.73s`) and `QECANN_COMPACT=3` (`6.67s`), with `avg_copy_ms` dropping from `2.03–2.50 ms` to `1.10–1.55 ms`.
 
 </details>
 

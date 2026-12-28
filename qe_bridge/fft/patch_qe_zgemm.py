@@ -152,13 +152,20 @@ def patch_cegterg(qe_root: Path) -> None:
         src,
         flags=re.IGNORECASE,
     )
-    # Also reset g_ceg_ethr before any early RETURN inside cegterg so error exits cannot leak ethr
-    src = re.sub(
-        r"^(\s*)RETURN(\s*(?:!.*)?)$",
-        r"\1CALL qzeth(1.0d0)\n\1RETURN\2",
+    # Also reset g_ceg_ethr before standalone, labeled, or single-line IF (...) RETURN inside cegterg
+    src, n_ret1 = re.subn(
+        r"^(\s*(?:\d+\s+)?)RETURN(\s*(?:!.*)?)$",
+        r"\1CALL qzeth(1.0d0)\n  RETURN\2",
         src,
         flags=re.IGNORECASE | re.MULTILINE,
     )
+    src, n_ret2 = re.subn(
+        r"^(\s*)IF\s*(\([^!\n]+\))\s*RETURN(\s*(?:!.*)?)$",
+        r"\1IF \2 THEN\n\1   CALL qzeth(1.0d0)\n\1   RETURN\n\1ENDIF\3",
+        src,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    print(f"  [cegterg] injected qzeth(1.0d0) before {n_ret1} RETURN + {n_ret2} IF-RETURN sites")
 
     proxy_sub = """
 !-----------------------------------------------------------------------
