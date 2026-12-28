@@ -1,0 +1,801 @@
+diff --git a/KS_Solvers/DENSE/rotate_wfc_k.f90 b/KS_Solvers/DENSE/rotate_wfc_k.f90
+index 8dd13dc..da37186 100644
+--- a/KS_Solvers/DENSE/rotate_wfc_k.f90
++++ b/KS_Solvers/DENSE/rotate_wfc_k.f90
+@@ -84,7 +84,7 @@ SUBROUTINE rotate_wfc_k( h_psi_ptr, s_psi_ptr, overlap, &
+   CALL divide(inter_bgrp_comm,nstart,n_start,n_end)
+   my_n = n_end - n_start + 1; !write (*,*) nstart,n_start,n_end
+   if (n_start .le. n_end) &
+-  call ZGEMM( 'C','N', nstart, my_n, kdim, (1.D0,0.D0), psi, kdmx, aux(1,n_start), kdmx, (0.D0,0.D0), hc(1,n_start), nstart )
++  CALL qzgmm( 'C','N', nstart, my_n, kdim, (1.D0,0.D0), psi, kdmx, aux(1,n_start), kdmx, (0.D0,0.D0), hc(1,n_start), nstart )
+   CALL mp_sum( hc, inter_bgrp_comm )
+   !            
+   CALL mp_sum( hc, intra_bgrp_comm )
+@@ -99,7 +99,7 @@ SUBROUTINE rotate_wfc_k( h_psi_ptr, s_psi_ptr, overlap, &
+   ELSE
+      !
+      if (n_start .le. n_end) &
+-     CALL ZGEMM( 'C','N', nstart, my_n, kdim, (1.D0,0.D0), psi, kdmx, psi(1,n_start), kdmx, (0.D0,0.D0), sc(1,n_start), nstart )
++     CALL qzgmm( 'C','N', nstart, my_n, kdim, (1.D0,0.D0), psi, kdmx, psi(1,n_start), kdmx, (0.D0,0.D0), sc(1,n_start), nstart )
+      !  
+   END IF
+   CALL mp_sum( sc, inter_bgrp_comm )
+@@ -120,7 +120,7 @@ SUBROUTINE rotate_wfc_k( h_psi_ptr, s_psi_ptr, overlap, &
+   !  
+   aux=(0.D0,0.D0)
+   if (n_start .le. n_end) &
+-  CALL ZGEMM( 'N','N', kdim, nbnd, my_n, (1.D0,0.D0), psi(1,n_start), kdmx, vc(n_start,1), nstart, (0.D0,0.D0), aux, kdmx )
++  CALL qzgmm( 'N','N', kdim, nbnd, my_n, (1.D0,0.D0), psi(1,n_start), kdmx, vc(n_start,1), nstart, (0.D0,0.D0), aux, kdmx )
+   CALL mp_sum( aux, inter_bgrp_comm )
+   !     
+   evc(:,:) = aux(:,1:nbnd)
+@@ -324,7 +324,7 @@ CONTAINS
+ 
+            ! use blas subs. on the matrix block
+ 
+-           CALL ZGEMM( 'C', 'N', nr, nc, kdim, ( 1.D0, 0.D0 ),  v(1,ir), kdmx, w(1,ic), kdmx, ( 0.D0, 0.D0 ), work, nx )
++           CALL qzgmm( 'C', 'N', nr, nc, kdim, ( 1.D0, 0.D0 ),  v(1,ir), kdmx, w(1,ic), kdmx, ( 0.D0, 0.D0 ), work, nx )
+ 
+            ! accumulate result on dm of root proc.
+            CALL mp_root_sum( work, dm, root, ortho_parent_comm )
+@@ -374,13 +374,13 @@ CONTAINS
+                  !  this proc sends his block
+                  ! 
+                  CALL mp_bcast( vc(:,1:nc), root, ortho_parent_comm )
+-                 CALL ZGEMM( 'N', 'N', kdim, nc, nr, ( 1.D0, 0.D0 ), psi(1,ir), kdmx, vc, nx, beta, aux(1,ic), kdmx )
++                 CALL qzgmm( 'N', 'N', kdim, nc, nr, ( 1.D0, 0.D0 ), psi(1,ir), kdmx, vc, nx, beta, aux(1,ic), kdmx )
+               ELSE
+                  !
+                  !  all other procs receive
+                  ! 
+                  CALL mp_bcast( vtmp(:,1:nc), root, ortho_parent_comm )
+-                 CALL ZGEMM( 'N', 'N', kdim, nc, nr, ( 1.D0, 0.D0 ), psi(1,ir), kdmx, vtmp, nx, beta, aux(1,ic), kdmx )
++                 CALL qzgmm( 'N', 'N', kdim, nc, nr, ( 1.D0, 0.D0 ), psi(1,ir), kdmx, vtmp, nx, beta, aux(1,ic), kdmx )
+               END IF
+               ! 
+ 
+diff --git a/KS_Solvers/Davidson/cegterg.f90 b/KS_Solvers/Davidson/cegterg.f90
+index dce1aee..42023a9 100644
+--- a/KS_Solvers/Davidson/cegterg.f90
++++ b/KS_Solvers/Davidson/cegterg.f90
+@@ -121,7 +121,12 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+     !    the first nvec columns contain the trial eigenvectors
+   !
+   nhpsi = 0
+-  CALL start_clock( 'cegterg' ); !write(*,*) 'start cegterg' ; FLUSH(6)
++  CALL start_clock( 'cegterg' )
++  IF ( uspp ) THEN
++     CALL qzeth(ethr)
++  ELSE
++     CALL qzeth(1.0d0)
++  ENDIF; !write(*,*) 'start cegterg' ; FLUSH(6)
+   !
+   !$acc data deviceptr(evc, e)
+   !
+@@ -204,7 +209,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+   my_n = n_end - n_start + 1; !write (*,*) nbase,n_start,n_end
+   !
+   if (n_start .le. n_end) &
+-  CALL ZGEMM( 'C','N', nbase, my_n, kdim, ONE, psi, kdmx, hpsi(1,n_start), kdmx, ZERO, hc(1,n_start), nvecx )
++  CALL qzgmm( 'C','N', nbase, my_n, kdim, ONE, psi, kdmx, hpsi(1,n_start), kdmx, ZERO, hc(1,n_start), nvecx )
+   !
+   if (n_start .le. n_end) & 
+ #if defined(__CUDA)
+@@ -223,7 +228,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+   ELSE
+      !
+      if (n_start .le. n_end) &
+-     CALL ZGEMM( 'C','N', nbase, my_n, kdim, ONE, psi, kdmx, psi(1,n_start), kdmx, &
++     CALL qzgmm( 'C','N', nbase, my_n, kdim, ONE, psi, kdmx, psi(1,n_start), kdmx, &
+                  ZERO, sc(1,n_start), nvecx )
+      !
+   END IF
+@@ -354,7 +359,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+      ELSE
+         !
+         if (n_start .le. n_end) &
+-        CALL ZGEMM( 'N','N', kdim, notcnv, my_n, ONE, psi(1,n_start), kdmx, vc(n_start,1), nvecx, &
++        CALL qzgmm( 'N','N', kdim, notcnv, my_n, ONE, psi(1,n_start), kdmx, vc(n_start,1), nvecx, &
+                     ZERO, psi(1,nb1), kdmx )
+         !
+      END IF
+@@ -389,7 +394,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+      !
+      !$acc host_data use_device(psi, hpsi, vc, ew)
+      if (n_start .le. n_end) &
+-     CALL ZGEMM( 'N','N', kdim, notcnv, my_n, ONE, hpsi(1,n_start), kdmx, vc(n_start,1), nvecx, &
++     CALL qzgmm( 'N','N', kdim, notcnv, my_n, ONE, hpsi(1,n_start), kdmx, vc(n_start,1), nvecx, &
+                  ONE, psi(1,nb1), kdmx )
+      CALL mp_sum( psi(:,nb1:nbase+notcnv), inter_bgrp_comm )
+      !
+@@ -473,7 +478,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+      CALL mp_type_create_column_section(sc(1,1), nbase, notcnv, nvecx, column_section_type)
+      my_n = n_end - n_start + 1; !write (*,*) nbase+notcnv,n_start,n_end
+      !
+-     CALL ZGEMM( 'C','N', notcnv, my_n, kdim, ONE, hpsi(1,nb1), kdmx, psi(1,n_start), kdmx, &
++     CALL qzgmm( 'C','N', notcnv, my_n, kdim, ONE, hpsi(1,nb1), kdmx, psi(1,n_start), kdmx, &
+                  ZERO, hc(nb1,n_start), nvecx )
+      !
+      if (n_start .le. n_end) &
+@@ -493,7 +498,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+         !     
+      ELSE
+         !
+-        CALL ZGEMM( 'C','N', notcnv, my_n, kdim, ONE, psi(1,nb1), kdmx, psi(1,n_start), kdmx, &
++        CALL qzgmm( 'C','N', notcnv, my_n, kdim, ONE, psi(1,nb1), kdmx, psi(1,n_start), kdmx, &
+                     ZERO, sc(nb1,n_start), nvecx )
+         !
+      END IF
+@@ -583,7 +588,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+         CALL divide(inter_bgrp_comm,nbase,n_start,n_end)
+         my_n = n_end - n_start + 1; !write (*,*) nbase,n_start,n_end
+         !$acc host_data use_device(psi, vc)
+-        CALL ZGEMM( 'N','N', kdim, nvec, my_n, ONE, psi(1,n_start), kdmx, vc(n_start,1), nvecx, &
++        CALL qzgmm( 'N','N', kdim, nvec, my_n, ONE, psi(1,n_start), kdmx, vc(n_start,1), nvecx, &
+                     ZERO, evc, kdmx )
+         !$acc end host_data
+         CALL mp_sum( evc, inter_bgrp_comm )
+@@ -626,7 +631,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+            !
+         END IF
+         !
+-        CALL ZGEMM( 'N','N', kdim, nvec, my_n, ONE, hpsi(1,n_start), kdmx, vc(n_start,1), nvecx, &
++        CALL qzgmm( 'N','N', kdim, nvec, my_n, ONE, hpsi(1,n_start), kdmx, vc(n_start,1), nvecx, &
+                     ZERO, psi(1,nvec+1), kdmx )
+         CALL dev_memcpy(hpsi, psi(:,nvec+1:), &
+                                         (/1, npwx*npol/), 1, &
+@@ -681,6 +686,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+   !
+   !$acc end data 
+   !
++  CALL qzeth(1.0d0)
+   CALL stop_clock( 'cegterg' ); !write(*,*) 'stop cegterg' ; FLUSH(6)
+   !call print_clock( 'cegterg' )
+   !call print_clock( 'cegterg:init' )
+@@ -689,6 +695,7 @@ SUBROUTINE cegterg( h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+   !call print_clock( 'cegterg:overlap' )
+   !call print_clock( 'cegterg:last' )
+   !
++  CALL qzeth(1.0d0)
+   RETURN
+   !
+ END SUBROUTINE cegterg
+@@ -802,6 +809,11 @@ SUBROUTINE pcegterg(h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+   !
+   nhpsi = 0
+   CALL start_clock( 'cegterg' )
++  IF ( uspp ) THEN
++     CALL qzeth(ethr)
++  ELSE
++     CALL qzeth(1.0d0)
++  ENDIF
+   !
+   CALL laxlib_getval( np_ortho = np_ortho, ortho_parent_comm = ortho_parent_comm, &
+     do_distr_diag_inside_bgrp = do_distr_diag_inside_bgrp )
+@@ -1208,6 +1220,7 @@ SUBROUTINE pcegterg(h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+   DEALLOCATE( hpsi )
+   DEALLOCATE( psi )  
+   !
++  CALL qzeth(1.0d0)
+   CALL stop_clock( 'cegterg' )
+   !call print_clock( 'cegterg' )
+   !call print_clock( 'cegterg:init' )
+@@ -1216,6 +1229,7 @@ SUBROUTINE pcegterg(h_psi_ptr, s_psi_ptr, uspp, g_psi_ptr, &
+   !call print_clock( 'cegterg:overlap' )
+   !call print_clock( 'cegterg:last' )
+   !
++  CALL qzeth(1.0d0)
+   RETURN
+   !
+   !
+@@ -1231,7 +1245,8 @@ CONTAINS
+            distmat( i, i ) = ( 1_DP , 0_DP )
+         END DO
+      END IF 
+-     RETURN
++     CALL qzeth(1.0d0)
++  RETURN
+   END SUBROUTINE set_to_identity
+   !
+   !
+@@ -1335,12 +1350,12 @@ CONTAINS
+                  !
+               ELSE
+                  !
+-                 CALL ZGEMM( 'N', 'N', kdim, notcl, nr, ONE, &
++                 CALL qzgmm( 'N', 'N', kdim, notcl, nr, ONE, &
+                     psi(1, ir), kdmx, vtmp, nx, beta, psi(1,nb1+ic-1), kdmx )
+                  !
+               END IF
+               !
+-              CALL ZGEMM( 'N', 'N', kdim, notcl, nr, ONE, &
++              CALL qzgmm( 'N', 'N', kdim, notcl, nr, ONE, &
+                       hpsi(1, ir), kdmx, vtmp, nx, beta, ptmp, kdmx )
+ 
+               beta = ONE
+@@ -1375,7 +1390,8 @@ CONTAINS
+      DEALLOCATE( vtmp )
+      DEALLOCATE( ptmp )
+ 
+-     RETURN
++     CALL qzeth(1.0d0)
++  RETURN
+   END SUBROUTINE hpsi_dot_v
+   !
+   !
+@@ -1411,14 +1427,14 @@ CONTAINS
+                  !  this proc sends his block
+                  ! 
+                  CALL mp_bcast( vl(:,1:nc), root, ortho_parent_comm )
+-                 CALL ZGEMM( 'N', 'N', kdim, nc, nr, ONE, &
++                 CALL qzgmm( 'N', 'N', kdim, nc, nr, ONE, &
+                           psi(1,ir), kdmx, vl, nx, beta, evc(1,ic), kdmx )
+               ELSE
+                  !
+                  !  all other procs receive
+                  ! 
+                  CALL mp_bcast( vtmp(:,1:nc), root, ortho_parent_comm )
+-                 CALL ZGEMM( 'N', 'N', kdim, nc, nr, ONE, &
++                 CALL qzgmm( 'N', 'N', kdim, nc, nr, ONE, &
+                           psi(1,ir), kdmx, vtmp, nx, beta, evc(1,ic), kdmx )
+               END IF
+               ! 
+@@ -1433,7 +1449,8 @@ CONTAINS
+      !
+      DEALLOCATE( vtmp )
+ 
+-     RETURN
++     CALL qzeth(1.0d0)
++  RETURN
+   END SUBROUTINE refresh_evc
+   !
+   !
+@@ -1492,7 +1509,8 @@ CONTAINS
+      !
+      DEALLOCATE( vtmp )
+ 
+-     RETURN
++     CALL qzeth(1.0d0)
++  RETURN
+   END SUBROUTINE refresh_spsi
+   !
+   !
+@@ -1529,14 +1547,14 @@ CONTAINS
+                  !  this proc sends his block
+                  ! 
+                  CALL mp_bcast( vl(:,1:nc), root, ortho_parent_comm )
+-                 CALL ZGEMM( 'N', 'N', kdim, nc, nr, ONE, &
++                 CALL qzgmm( 'N', 'N', kdim, nc, nr, ONE, &
+                           hpsi(1,ir), kdmx, vl, nx, beta, psi(1,nvec+ic), kdmx )
+               ELSE
+                  !
+                  !  all other procs receive
+                  ! 
+                  CALL mp_bcast( vtmp(:,1:nc), root, ortho_parent_comm )
+-                 CALL ZGEMM( 'N', 'N', kdim, nc, nr, ONE, &
++                 CALL qzgmm( 'N', 'N', kdim, nc, nr, ONE, &
+                           hpsi(1,ir), kdmx, vtmp, nx, beta, psi(1,nvec+ic), kdmx )
+               END IF
+               ! 
+@@ -1552,7 +1570,8 @@ CONTAINS
+      !
+      CALL threaded_memcpy(hpsi, psi(1,nvec+1), nvec*npol*npwx*2)
+      !
+-     RETURN
++     CALL qzeth(1.0d0)
++  RETURN
+   END SUBROUTINE refresh_hpsi
+   !
+   !
+@@ -1589,7 +1608,7 @@ CONTAINS
+ 
+            ! use blas subs. on the matrix block
+ 
+-           CALL ZGEMM( 'C', 'N', nr, nc, kdim, ONE , &
++           CALL qzgmm( 'C', 'N', nr, nc, kdim, ONE , &
+                        v(1,ir), kdmx, w(1,ic), kdmx, ZERO, work, nx )
+ 
+            ! accumulate result on dm of root proc.
+@@ -1607,7 +1626,8 @@ CONTAINS
+      !
+      DEALLOCATE( work )
+      !
+-     RETURN
++     CALL qzeth(1.0d0)
++  RETURN
+   END SUBROUTINE compute_distmat
+   !
+   !
+@@ -1649,7 +1669,7 @@ CONTAINS
+               !
+               root = rank_ip( ipr, ipc )
+ 
+-              CALL ZGEMM( 'C', 'N', nr, nc, kdim, ONE, v(1, ir), &
++              CALL qzgmm( 'C', 'N', nr, nc, kdim, ONE, v(1, ir), &
+                           kdmx, w(1,ii), kdmx, ZERO, vtmp, nx )
+               IF (ortho_parent_comm.ne.intra_bgrp_comm .and. nbgrp > 1) vtmp = vtmp/nbgrp
+               !
+@@ -1669,7 +1689,8 @@ CONTAINS
+      CALL laxlib_zsqmher( nbase+notcnv, dm, nx, idesc )
+      !
+      DEALLOCATE( vtmp )
+-     RETURN
++     CALL qzeth(1.0d0)
++  RETURN
+   END SUBROUTINE update_distmat
+   !
+   !
+@@ -1684,7 +1705,8 @@ CONTAINS
+         END DO
+      END IF
+      CALL mp_sum( e(1:nbase), ortho_parent_comm )
+-     RETURN
++     CALL qzeth(1.0d0)
++  RETURN
+   END SUBROUTINE set_e_from_h
+   !
+   SUBROUTINE set_h_from_e()
+@@ -1699,7 +1721,51 @@ CONTAINS
+            END DO
+         END IF
+      END IF
+-     RETURN
++     CALL qzeth(1.0d0)
++  RETURN
+   END SUBROUTINE set_h_from_e
+   !
+ END SUBROUTINE pcegterg
++
++!-----------------------------------------------------------------------
++SUBROUTINE qzgmm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
++  USE, INTRINSIC :: iso_c_binding, ONLY : c_int, c_int32_t, c_double
++  IMPLICIT NONE
++  CHARACTER(LEN=1), INTENT(IN) :: transa, transb
++  INTEGER, INTENT(IN) :: m, n, k, lda, ldb, ldc
++  COMPLEX(KIND=8), INTENT(IN) :: alpha, beta
++  COMPLEX(KIND=8), INTENT(IN) :: a(*), b(*)
++  COMPLEX(KIND=8), INTENT(INOUT) :: c(*)
++  INTERFACE
++     FUNCTION qecann_zgemm_ceg(ta, tb, m_i, n_i, k_i, ar, ai, a_dp, lda_i, &
++          b_dp, ldb_i, br, bi, c_dp, ldc_i) BIND(C, name="qecann_zgemm_ceg") RESULT(rc)
++       IMPORT :: c_int, c_int32_t, c_double
++       INTEGER(c_int32_t), VALUE :: ta, tb, m_i, n_i, k_i, lda_i, ldb_i, ldc_i
++       REAL(c_double), VALUE :: ar, ai, br, bi
++       COMPLEX(c_double), INTENT(IN) :: a_dp(*), b_dp(*)
++       COMPLEX(c_double), INTENT(INOUT) :: c_dp(*)
++       INTEGER(c_int) :: rc
++     END FUNCTION qecann_zgemm_ceg
++  END INTERFACE
++  INTEGER(c_int) :: rc
++  rc = qecann_zgemm_ceg( INT(IACHAR(transa), c_int32_t), INT(IACHAR(transb), c_int32_t), &
++       INT(m, c_int32_t), INT(n, c_int32_t), INT(k, c_int32_t), &
++       REAL(alpha, c_double), AIMAG(alpha), a, INT(lda, c_int32_t), &
++       b, INT(ldb, c_int32_t), REAL(beta, c_double), AIMAG(beta), c, INT(ldc, c_int32_t) )
++  IF ( rc /= 0_c_int ) THEN
++     CALL ZGEMM( transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc )
++  ENDIF
++END SUBROUTINE qzgmm
++
++SUBROUTINE qzeth(ethr_in)
++  USE, INTRINSIC :: iso_c_binding, ONLY : c_double
++  IMPLICIT NONE
++  REAL(KIND=8), INTENT(IN) :: ethr_in
++  INTERFACE
++     SUBROUTINE qecann_set_ceg_ethr(e) BIND(C, name="qecann_set_ceg_ethr")
++       IMPORT :: c_double
++       REAL(c_double), VALUE :: e
++     END SUBROUTINE qecann_set_ceg_ethr
++  END INTERFACE
++  CALL qecann_set_ceg_ethr(REAL(ethr_in, c_double))
++END SUBROUTINE qzeth
+diff --git a/Modules/becmod.f90 b/Modules/becmod.f90
+index 20822fb..87ab0be 100644
+--- a/Modules/becmod.f90
++++ b/Modules/becmod.f90
+@@ -1090,7 +1090,19 @@ CONTAINS
+     USE mp_bands, ONLY : intra_bgrp_comm
+     USE mp,       ONLY : mp_sum
+ 
++    USE, INTRINSIC :: iso_c_binding, ONLY : c_int, c_int32_t, c_double
+     IMPLICIT NONE
++    INTERFACE
++       FUNCTION qecann_calbec_k(npwx_i, npw_i, nkb_i, m_i, beta_dp, psi_dp, betapsi_dp) &
++            BIND(C, name="qecann_calbec_k") RESULT(rc)
++         IMPORT :: c_int, c_int32_t, c_double
++         INTEGER(c_int32_t), VALUE :: npwx_i, npw_i, nkb_i, m_i
++         COMPLEX(c_double), INTENT(IN) :: beta_dp(*), psi_dp(*)
++         COMPLEX(c_double), INTENT(OUT) :: betapsi_dp(*)
++         INTEGER(c_int) :: rc
++       END FUNCTION qecann_calbec_k
++    END INTERFACE
++    INTEGER(c_int) :: qec_cb_rc
+     COMPLEX (DP), INTENT (in) :: beta(:,:), psi(:,:)
+     COMPLEX (DP), INTENT (out) :: betapsi(:,:)
+     INTEGER, INTENT (in) :: npw
+@@ -1125,8 +1137,12 @@ CONTAINS
+        !
+     ELSE
+        !
+-       CALL ZGEMM( 'C', 'N', nkb, m, npw, (1.0_DP,0.0_DP), &
+-                 beta, npwx, psi, npwx, (0.0_DP,0.0_DP), betapsi, nkb )
++       qec_cb_rc = qecann_calbec_k( INT(npwx, c_int32_t), INT(npw, c_int32_t), &
++            INT(nkb, c_int32_t), INT(m, c_int32_t), beta, psi, betapsi )
++       IF ( qec_cb_rc /= 0_c_int ) THEN
++          CALL ZGEMM( 'C', 'N', nkb, m, npw, (1.0_DP,0.0_DP), &
++                    beta, npwx, psi, npwx, (0.0_DP,0.0_DP), betapsi, nkb )
++       ENDIF
+        !
+     ENDIF
+     !
+diff --git a/PW/src/add_vuspsi.f90 b/PW/src/add_vuspsi.f90
+index add9571..3b2a2fe 100644
+--- a/PW/src/add_vuspsi.f90
++++ b/PW/src/add_vuspsi.f90
+@@ -177,7 +177,19 @@ SUBROUTINE add_vuspsi( lda, n, m, hpsi )
+        !-----------------------------------------------------------------------
+        !! See add_vuspsi_gamma for comments
+        !
++       USE, INTRINSIC :: iso_c_binding, ONLY : c_int, c_int32_t, c_double
+        IMPLICIT NONE
++       INTERFACE
++          FUNCTION qecann_add_vuspsi_k(lda_i, n_i, m_i, nkb_i, vkb_dp, ps_dp, hpsi_dp) &
++               BIND(C, name="qecann_add_vuspsi_k") RESULT(rc)
++            IMPORT :: c_int, c_int32_t, c_double
++            INTEGER(c_int32_t), VALUE :: lda_i, n_i, m_i, nkb_i
++            COMPLEX(c_double), INTENT(IN) :: vkb_dp(*), ps_dp(*)
++            COMPLEX(c_double), INTENT(INOUT) :: hpsi_dp(*)
++            INTEGER(c_int) :: rc
++          END FUNCTION qecann_add_vuspsi_k
++       END INTERFACE
++       INTEGER(c_int) :: qec_av_rc
+        !
+        COMPLEX(DP), ALLOCATABLE :: ps(:,:), deeaux(:,:)
+        INTEGER :: ierr
+@@ -212,8 +224,12 @@ SUBROUTINE add_vuspsi( lda, n, m, hpsi )
+           !
+        ENDDO
+        !
+-       CALL ZGEMM( 'N', 'N', n, m, nkb, ( 1.D0, 0.D0 ) , vkb, &
+-                   lda, ps, nkb, ( 1.D0, 0.D0 ) , hpsi, lda )
++       qec_av_rc = qecann_add_vuspsi_k( INT(lda, c_int32_t), INT(n, c_int32_t), &
++            INT(m, c_int32_t), INT(nkb, c_int32_t), vkb(1,1), ps(1,1), hpsi(1,1) )
++       IF ( qec_av_rc /= 0_c_int ) THEN
++          CALL ZGEMM( 'N', 'N', n, m, nkb, ( 1.D0, 0.D0 ) , vkb, &
++                      lda, ps, nkb, ( 1.D0, 0.D0 ) , hpsi, lda )
++       ENDIF
+        !
+        DEALLOCATE( ps )
+        !
+diff --git a/PW/src/sum_band.f90 b/PW/src/sum_band.f90
+index dfd6771..7d79bfa 100644
+--- a/PW/src/sum_band.f90
++++ b/PW/src/sum_band.f90
+@@ -485,9 +485,26 @@ SUBROUTINE sum_band()
+        USE fft_helper_subroutines, ONLY : fftx_ntgrp, fftx_tgpe, &
+                           tg_reduce_rho, tg_get_nnr, tg_get_group_nr3
+        USE uspp_init,    ONLY : init_us_2
++       USE, INTRINSIC :: iso_c_binding, ONLY : c_int, c_int32_t, c_double
+        USE klist,        ONLY : nelec
+        !
+        IMPLICIT NONE
++       INTERFACE
++          FUNCTION qecann_sum_band_3d_sparse(lda, n, m, nr1, nr2, nr3, igk, nl, psi, wg, rho_r) &
++               BIND(C, name="qecann_sum_band_3d_sparse") RESULT(rc)
++            IMPORT :: c_int, c_int32_t, c_double
++            INTEGER(c_int32_t), VALUE :: lda, n, m, nr1, nr2, nr3
++            INTEGER(c_int32_t), INTENT(IN) :: igk(*), nl(*)
++            COMPLEX(c_double), INTENT(IN) :: psi(*)
++            REAL(c_double), INTENT(IN) :: wg(*)
++            REAL(c_double), INTENT(INOUT) :: rho_r(*)
++            INTEGER(c_int) :: rc
++          END FUNCTION qecann_sum_band_3d_sparse
++       END INTERFACE
++       INTEGER(c_int) :: qec_sb_rc
++       INTEGER :: qec_sb_m, qec_sb_b
++       LOGICAL :: qec_sb_done, qec_sb_fail
++       REAL(c_double), ALLOCATABLE :: qec_sb_w(:)
+        !
+        ! ... local variables
+        !
+@@ -594,6 +611,8 @@ SUBROUTINE sum_band()
+           !
+           ! ... here we compute the band energy: the sum of the eigenvalues
+           !
++          qec_sb_done = .FALSE.
++          qec_sb_fail = .FALSE.
+           DO ibnd = ibnd_start, ibnd_end, incr
+              !
+              IF( use_tg ) THEN
+@@ -706,11 +725,32 @@ SUBROUTINE sum_band()
+                    !
+                 ELSE
+                    !
+-                   CALL wave_g2r( evc(1:npw,ibnd:ibnd), psic, dffts, igk=igk_k(:,ik) )
+-                   !
+-                   ! ... increment the charge density ...
+-                   !
+-                   CALL get_rho( rho%of_r(:,current_spin), dffts%nnr, w1, psic )
++                   IF ( (dffts%nr1 * dffts%nr2 * dffts%nr3 == dffts%nnr) .AND. &
++                        (.NOT. noncolin) .AND. (.NOT. (xclib_dft_is('meta') .OR. lxdm)) .AND. &
++                        (.NOT. qec_sb_fail) ) THEN
++                      IF ( .NOT. qec_sb_done ) THEN
++                         qec_sb_m = ibnd_end - ibnd_start + 1
++                         ALLOCATE( qec_sb_w(qec_sb_m) )
++                         DO qec_sb_b = 1, qec_sb_m
++                            qec_sb_w(qec_sb_b) = wg(ibnd_start + qec_sb_b - 1, ik) / omega
++                         ENDDO
++                         qec_sb_rc = qecann_sum_band_3d_sparse( INT(SIZE(evc,1), c_int32_t), &
++                              INT(npw, c_int32_t), INT(qec_sb_m, c_int32_t), &
++                              INT(dffts%nr1, c_int32_t), INT(dffts%nr2, c_int32_t), INT(dffts%nr3, c_int32_t), &
++                              igk_k(1, ik), dffts%nl(1), evc(1, ibnd_start), qec_sb_w, rho%of_r(1, current_spin) )
++                         DEALLOCATE( qec_sb_w )
++                         IF ( qec_sb_rc == 0_c_int ) THEN
++                            qec_sb_done = .TRUE.
++                         ELSE
++                            qec_sb_fail = .TRUE.
++                            CALL wave_g2r( evc(1:npw,ibnd:ibnd), psic, dffts, igk=igk_k(:,ik) )
++                            CALL get_rho( rho%of_r(:,current_spin), dffts%nnr, w1, psic )
++                         ENDIF
++                      ENDIF
++                   ELSE
++                      CALL wave_g2r( evc(1:npw,ibnd:ibnd), psic, dffts, igk=igk_k(:,ik) )
++                      CALL get_rho( rho%of_r(:,current_spin), dffts%nnr, w1, psic )
++                   ENDIF
+                    !
+                 ENDIF
+                 !
+diff --git a/PW/src/vloc_psi.f90 b/PW/src/vloc_psi.f90
+index 92c6215..4ddab06 100644
+--- a/PW/src/vloc_psi.f90
++++ b/PW/src/vloc_psi.f90
+@@ -164,10 +164,25 @@ SUBROUTINE vloc_psi_k( lda, n, m, psi, v, hpsi )
+   USE fft_base,               ONLY : dffts
+   USE fft_wave
+   USE fft_helper_subroutines, ONLY : fftx_ntgrp, tg_get_nnr, tg_get_group_nr3
++  USE, INTRINSIC :: iso_c_binding, ONLY : c_int, c_int32_t, c_double
+   USE wavefunctions,          ONLY : psic
+   !
+   IMPLICIT NONE
+   !
++  INTERFACE
++     FUNCTION qecann_vloc_psi_3d_sparse(lda, n, m, nr1, nr2, nr3, igk, nl, psi, v_r, hpsi) &
++          BIND(C, name="qecann_vloc_psi_3d_sparse") RESULT(rc)
++       IMPORT :: c_int, c_int32_t, c_double
++       INTEGER(c_int32_t), VALUE :: lda, n, m, nr1, nr2, nr3
++       INTEGER(c_int32_t), INTENT(IN) :: igk(*), nl(*)
++       COMPLEX(c_double), INTENT(IN) :: psi(*)
++       REAL(c_double), INTENT(IN) :: v_r(*)
++       COMPLEX(c_double), INTENT(INOUT) :: hpsi(*)
++       INTEGER(c_int) :: rc
++     END FUNCTION qecann_vloc_psi_3d_sparse
++  END INTERFACE
++  INTEGER(c_int) :: qec_rc
++  !
+   INTEGER, INTENT(IN) :: lda
+   !! leading dimension of arrays psi, hpsi
+   INTEGER, INTENT(IN) :: n
+@@ -254,34 +269,29 @@ SUBROUTINE vloc_psi_k( lda, n, m, psi, v, hpsi )
+      !
+   ELSE
+      !
+-     DO ibnd = 1, m
+-        !
+-        CALL wave_g2r( psi(1:n,ibnd:ibnd), psic, dffts, igk=igk_k(:,current_k) )
+-        !
+-!        write (6,*) 'wfc R '
+-!        write (6,99) (psic(i), i=1,400)
+-        !
+-        !$omp parallel do
+-        DO j = 1, dffts_nnr
+-           psic(j) = psic(j) * v(j)
+-        ENDDO
+-        !$omp end parallel do
+-        !
+-!        write (6,*) 'v psi R '
+-!        write (6,99) (psic(i), i=1,400)
+-        !
+-        CALL wave_r2g( psic(1:dffts_nnr), vpsi(1:n,:), dffts, igk=igk_k(:,current_k) )
+-        !
+-        !$omp parallel do
+-        DO i = 1, n
+-           hpsi(i,ibnd) = hpsi(i,ibnd) + vpsi(i,1)
++     qec_rc = 1_c_int
++     IF ( dffts%nr1 * dffts%nr2 * dffts%nr3 == dffts_nnr ) THEN
++        qec_rc = qecann_vloc_psi_3d_sparse( &
++             INT(lda, c_int32_t), INT(n, c_int32_t), INT(m, c_int32_t), &
++             INT(dffts%nr1, c_int32_t), INT(dffts%nr2, c_int32_t), INT(dffts%nr3, c_int32_t), &
++             igk_k(1, current_k), dffts%nl(1), psi(1, 1), v(1), hpsi(1, 1) )
++     ENDIF
++     IF ( qec_rc /= 0_c_int ) THEN
++        DO ibnd = 1, m
++           CALL wave_g2r( psi(1:n,ibnd:ibnd), psic, dffts, igk=igk_k(:,current_k) )
++           !$omp parallel do
++           DO j = 1, dffts_nnr
++              psic(j) = psic(j) * v(j)
++           ENDDO
++           !$omp end parallel do
++           CALL wave_r2g( psic(1:dffts_nnr), vpsi(1:n,:), dffts, igk=igk_k(:,current_k) )
++           !$omp parallel do
++           DO i = 1, n
++              hpsi(i,ibnd) = hpsi(i,ibnd) + vpsi(i,1)
++           ENDDO
++           !$omp end parallel do
+         ENDDO
+-        !$omp end parallel do
+-        !
+-!        write (6,*) 'v psi G ', ibnd
+-!        write (6,99) (psic(i), i=1,400)
+-        !
+-     ENDDO
++     ENDIF
+      !
+   ENDIF
+   !
+diff --git a/dft-d3/core.f90 b/dft-d3/core.f90
+index 020e0f5..20554dc 100644
+--- a/dft-d3/core.f90
++++ b/dft-d3/core.f90
+@@ -1883,9 +1883,29 @@ contains
+       & rcov,rs6,rs8,rs10,alp6,alp8,alp10,version,noabc,&
+       & e6,e8,e10,e12,e63,lat,rthr,rep_vdw,cn_thr,rep_cn)
+ 
++    use, intrinsic :: iso_c_binding, only: c_int, c_int32_t, c_float, c_double
+     USE mp_images,    ONLY : me_image , nproc_image, intra_image_comm
+     USE mp,           ONLY : mp_sum
++    interface
++      function qecann_d3_zero_2body(n_pairs, dx, dy, dz, c6, c8, r0, &
++          s6, s8, sr6, sr8, out_e6, out_e8, out_fx, out_fy, out_fz) &
++          bind(C, name="qecann_d3_zero_2body") result(rc)
++        import :: c_int, c_int32_t, c_float, c_double
++        integer(c_int32_t), value :: n_pairs
++        real(c_float), intent(in) :: dx(*), dy(*), dz(*), c6(*), c8(*), r0(*)
++        real(c_float), value :: s6, s8, sr6, sr8
++        real(c_double), intent(out) :: out_e6, out_e8
++        real(c_float), intent(out) :: out_fx(*), out_fy(*), out_fz(*)
++        integer(c_int) :: rc
++      end function qecann_d3_zero_2body
++    end interface
+     integer :: mykey, na_s, na_e
++    integer(c_int32_t) :: qec_np, qec_cap, qec_rc
++    real(c_float), allocatable :: qec_dx(:), qec_dy(:), qec_dz(:)
++    real(c_float), allocatable :: qec_c6(:), qec_c8(:), qec_r0(:)
++    real(c_float), allocatable :: qec_fx(:), qec_fy(:), qec_fz(:)
++    real(c_float), allocatable :: qec_tmp(:)
++    real(c_double) :: qec_e6, qec_e8
+ 
+     integer, intent(in) :: max_elem,maxc
+     real(wp), intent(in):: r2r4(max_elem),rcov(max_elem)
+@@ -1981,9 +2001,117 @@ contains
+ 
+ 
+     else if ((version.eq.3).or.(version.eq.5)) then
+-      ! DFT-D3(zero-damping)
+-
++      ! DFT-D3(zero-damping) -> Ascend 910C offload for version==3
+       call pbcncoord(n,rcov,iz,xyz,cn,lat,rep_cn,crit_cn)
++      if (version.eq.3) then
++        qec_np = 0_c_int32_t
++        qec_cap = 4096_c_int32_t
++        allocate(qec_dx(qec_cap), qec_dy(qec_cap), qec_dz(qec_cap))
++        allocate(qec_c6(qec_cap), qec_c8(qec_cap), qec_r0(qec_cap))
++        do iat=na_s,min(na_e,n-1)
++          do jat=iat+1,n
++            call getc6(maxc,max_elem,c6ab,mxc,iz(iat),iz(jat),cn(iat),cn(jat),c6)
++            if (.not.noabc) then
++              ij=lin(jat,iat)
++              cc6ab(ij)=sqrt(c6)
++            end if
++            c8 = 3.0d0*r2r4(iz(iat))*r2r4(iz(jat))*c6
++            R0 = r0ab(iz(jat),iz(iat))
++            do taux=-rep_vdw(1),rep_vdw(1)
++              do tauy=-rep_vdw(2),rep_vdw(2)
++                do tauz=-rep_vdw(3),rep_vdw(3)
++                  tau=taux*lat(:,1)+tauy*lat(:,2)+tauz*lat(:,3)
++                  dx=xyz(1,iat)-xyz(1,jat)+tau(1)
++                  dy=xyz(2,iat)-xyz(2,jat)+tau(2)
++                  dz=xyz(3,iat)-xyz(3,jat)+tau(3)
++                  r2=dx*dx+dy*dy+dz*dz
++                  if (r2.gt.rthr) cycle
++                  qec_np = qec_np + 1_c_int32_t
++                  if (qec_np .gt. qec_cap) then
++                    allocate(qec_tmp(qec_cap*2))
++                    qec_tmp(1:qec_cap)=qec_dx; call move_alloc(qec_tmp,qec_dx)
++                    allocate(qec_tmp(qec_cap*2))
++                    qec_tmp(1:qec_cap)=qec_dy; call move_alloc(qec_tmp,qec_dy)
++                    allocate(qec_tmp(qec_cap*2))
++                    qec_tmp(1:qec_cap)=qec_dz; call move_alloc(qec_tmp,qec_dz)
++                    allocate(qec_tmp(qec_cap*2))
++                    qec_tmp(1:qec_cap)=qec_c6; call move_alloc(qec_tmp,qec_c6)
++                    allocate(qec_tmp(qec_cap*2))
++                    qec_tmp(1:qec_cap)=qec_c8; call move_alloc(qec_tmp,qec_c8)
++                    allocate(qec_tmp(qec_cap*2))
++                    qec_tmp(1:qec_cap)=qec_r0; call move_alloc(qec_tmp,qec_r0)
++                    qec_cap = qec_cap * 2_c_int32_t
++                  end if
++                  qec_dx(qec_np)=real(dx,c_float)
++                  qec_dy(qec_np)=real(dy,c_float)
++                  qec_dz(qec_np)=real(dz,c_float)
++                  qec_c6(qec_np)=real(c6,c_float)
++                  qec_c8(qec_np)=real(c8,c_float)
++                  qec_r0(qec_np)=real(R0,c_float)
++                end do
++              end do
++            end do
++          end do
++        end do
++        do iat=na_s,na_e
++          jat=iat
++          call getc6(maxc,max_elem,c6ab,mxc,iz(iat),iz(jat),cn(iat),cn(jat),c6)
++          if (.not.noabc) then
++            ij=lin(jat,iat)
++            cc6ab(ij)=sqrt(c6)
++          end if
++          c8 = 3.0d0*r2r4(iz(iat))*r2r4(iz(jat))*c6
++          R0 = r0ab(iz(jat),iz(iat))
++          do taux=-rep_vdw(1),rep_vdw(1)
++            do tauy=-rep_vdw(2),rep_vdw(2)
++              do tauz=-rep_vdw(3),rep_vdw(3)
++                if (taux.eq.0 .and. tauy.eq.0 .and. tauz.eq.0) cycle
++                tau=taux*lat(:,1)+tauy*lat(:,2)+tauz*lat(:,3)
++                dx=tau(1); dy=tau(2); dz=tau(3)
++                r2=dx*dx+dy*dy+dz*dz
++                if (r2.gt.rthr) cycle
++                qec_np = qec_np + 1_c_int32_t
++                if (qec_np .gt. qec_cap) then
++                  allocate(qec_tmp(qec_cap*2))
++                  qec_tmp(1:qec_cap)=qec_dx; call move_alloc(qec_tmp,qec_dx)
++                  allocate(qec_tmp(qec_cap*2))
++                  qec_tmp(1:qec_cap)=qec_dy; call move_alloc(qec_tmp,qec_dy)
++                  allocate(qec_tmp(qec_cap*2))
++                  qec_tmp(1:qec_cap)=qec_dz; call move_alloc(qec_tmp,qec_dz)
++                  allocate(qec_tmp(qec_cap*2))
++                  qec_tmp(1:qec_cap)=qec_c6; call move_alloc(qec_tmp,qec_c6)
++                  allocate(qec_tmp(qec_cap*2))
++                  qec_tmp(1:qec_cap)=qec_c8; call move_alloc(qec_tmp,qec_c8)
++                  allocate(qec_tmp(qec_cap*2))
++                  qec_tmp(1:qec_cap)=qec_r0; call move_alloc(qec_tmp,qec_r0)
++                  qec_cap = qec_cap * 2_c_int32_t
++                end if
++                qec_dx(qec_np)=real(dx,c_float)
++                qec_dy(qec_np)=real(dy,c_float)
++                qec_dz(qec_np)=real(dz,c_float)
++                qec_c6(qec_np)=real(0.5d0*c6,c_float)
++                qec_c8(qec_np)=real(0.5d0*c8,c_float)
++                qec_r0(qec_np)=real(R0,c_float)
++                counter=counter+1
++              end do
++            end do
++          end do
++        end do
++        allocate(qec_fx(max(1_c_int32_t,qec_np)), qec_fy(max(1_c_int32_t,qec_np)), qec_fz(max(1_c_int32_t,qec_np)))
++        qec_e6 = 0.0_c_double
++        qec_e8 = 0.0_c_double
++        qec_rc = qecann_d3_zero_2body(qec_np, qec_dx, qec_dy, qec_dz, &
++            qec_c6, qec_c8, qec_r0, 1.0_c_float, 1.0_c_float, &
++            real(rs6,c_float), real(rs8,c_float), qec_e6, qec_e8, &
++            qec_fx, qec_fy, qec_fz)
++        if (qec_rc .ne. 0_c_int) then
++          write(*,*) '[QECANN-D3] ERROR rc=', qec_rc
++          stop 1
++        end if
++        e6 = -dble(qec_e6)
++        e8 = -dble(qec_e8)
++        deallocate(qec_dx,qec_dy,qec_dz,qec_c6,qec_c8,qec_r0,qec_fx,qec_fy,qec_fz)
++      else
+ 
+       do iat=na_s,min(na_e,n-1)
+         do jat=iat+1,n
+@@ -2101,6 +2229,7 @@ contains
+         end do
+       end do
+       ! write(*,*)'counter(edisp): ',counter
++      end if
+     else if((version.eq.4).or.(version.eq.6)) then
+ 
+ 
+diff --git a/external/mbd b/external/mbd
+--- a/external/mbd
++++ b/external/mbd
+@@ -1 +1 @@
+-Subproject commit 82005cbb65bdf5d32ca021848eec8f19da956a77
++Subproject commit 82005cbb65bdf5d32ca021848eec8f19da956a77-dirty
