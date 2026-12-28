@@ -1538,6 +1538,9 @@ int qecann_add_vuspsi_k(
 // Supports transa in {'C','N'}, transb == 'N', alpha == (1,0), beta in {(0,0),(1,0)}.
 // Uses dedicated dZgB/hZgB buffers so vkb HBM caches (dVkbC/dVkbN) remain untouched.
 // Returns 0 on NPU success, >0 to fall back to CPU ZGEMM, <0 on ACL error.
+static double g_ceg_ethr = 1.0;
+void qecann_set_ceg_ethr(double ethr) { g_ceg_ethr = ethr; }
+
 int qecann_zgemm_ceg(
     int32_t ta, int32_t tb,
     int32_t m_i, int32_t n_i, int32_t k_i,
@@ -1550,6 +1553,9 @@ int qecann_zgemm_ceg(
     if (!zgemm_enabled()) return 1;
     const char *cegEnv = std::getenv("QECANN_CEGTERG_ZGEMM");
     if (cegEnv && cegEnv[0] == '0') return 1;
+    const char *ethrEnv = std::getenv("QECANN_CEGTERG_MIN_ETHR");
+    double minEthr = ethrEnv ? std::atof(ethrEnv) : 1.0e-8;
+    if (minEthr > 0.0 && g_ceg_ethr < minEthr) return 1;
 
     char ca = static_cast<char>(ta >= 'a' && ta <= 'z' ? ta - 32 : ta);
     char cb = static_cast<char>(tb >= 'a' && tb <= 'z' ? tb - 32 : tb);

@@ -1,0 +1,49 @@
+&CONTROL
+  calculation = 'scf',
+  prefix = 'fe_spin16',
+  pseudo_dir = '../../pseudo/',
+  outdir = '/tmp/qe_fe_spin16/',
+  tprnfor = .true.,
+  tstress = .true.,
+/
+&SYSTEM
+  ibrav = 0,
+  nat = 16,
+  ntyp = 1,
+  ecutwfc = 60.0,
+  nspin = 2,
+  starting_magnetization(1) = 0.6,
+  occupations = 'smearing',
+  smearing = 'mv',
+  degauss = 0.02,
+/
+&ELECTRONS
+  conv_thr = 1.0d-8,
+  mixing_beta = 0.3,
+  electron_maxstep = 100,
+/
+ATOMIC_SPECIES
+  Fe 55.845 Fe.pz-n-nc.UPF
+CELL_PARAMETERS angstrom
+  5.732000  0.000000  0.000000
+  0.000000  5.732000  0.000000
+  0.000000  0.000000  5.732000
+ATOMIC_POSITIONS crystal
+  Fe  0.000000  0.000000  0.015000
+  Fe  0.250000  0.250000  0.250000
+  Fe  0.500000  0.000000  0.000000
+  Fe  0.750000  0.250000  0.250000
+  Fe  0.000000  0.500000  0.000000
+  Fe  0.250000  0.750000  0.250000
+  Fe  0.500000  0.500000  0.000000
+  Fe  0.750000  0.750000  0.250000
+  Fe  0.000000  0.000000  0.500000
+  Fe  0.250000  0.250000  0.750000
+  Fe  0.500000  0.000000  0.500000
+  Fe  0.750000  0.250000  0.750000
+  Fe  0.000000  0.500000  0.500000
+  Fe  0.250000  0.750000  0.750000
+  Fe  0.500000  0.500000  0.500000
+  Fe  0.750000  0.750000  0.750000
+K_POINTS automatic
+  4 4 4 0 0 0

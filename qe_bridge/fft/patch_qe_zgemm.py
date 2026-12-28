@@ -117,8 +117,26 @@ def patch_cegterg(qe_root: Path) -> None:
         print(f"Backed up {f90} -> {bak}")
     src = bak.read_text(encoding="utf-8")
 
-    src, count = re.subn(r"\bCALL\s+ZGEMM\s*\(", "CALL qzgmm(", src, flags=re.IGNORECASE)
+    # Keep subspace overlap matrix `sc` ZGEMM calls in exact FP64 so LAPACK Cholesky
+    # in cdiaghg stays strictly positive-definite for USPP and tight ethr (<1e-9).
+    count = 0
+    skipped_sc = 0
+    lines = src.splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        if re.search(r"\bCALL\s+ZGEMM\s*\(", lines[i], flags=re.IGNORECASE):
+            stmt = lines[i]
+            if lines[i].rstrip().endswith("&") and i + 1 < len(lines):
+                stmt += lines[i + 1]
+            if re.search(r",\s*sc\s*\(", stmt, flags=re.IGNORECASE):
+                skipped_sc += 1
+            else:
+                lines[i] = re.sub(r"\bCALL\s+ZGEMM\s*\(", "CALL qzgmm(", lines[i], count=1, flags=re.IGNORECASE)
+                count += 1
+        i += 1
+    src = "".join(lines)
     assert count > 0, "Could not find any CALL ZGEMM in cegterg.f90!"
+    src = re.sub(r"(CALL\s+start_clock\s*\(\s*'cegterg'\s*\))", r"\1\n  CALL qzeth(ethr)", src, flags=re.IGNORECASE)
 
     proxy_sub = """
 !-----------------------------------------------------------------------
@@ -150,10 +168,23 @@ SUBROUTINE qzgmm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
      CALL ZGEMM( transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc )
   ENDIF
 END SUBROUTINE qzgmm
+
+SUBROUTINE qzeth(ethr_in)
+  USE, INTRINSIC :: iso_c_binding, ONLY : c_double
+  IMPLICIT NONE
+  REAL(KIND=8), INTENT(IN) :: ethr_in
+  INTERFACE
+     SUBROUTINE qecann_set_ceg_ethr(e) BIND(C, name="qecann_set_ceg_ethr")
+       IMPORT :: c_double
+       REAL(c_double), VALUE :: e
+     END SUBROUTINE qecann_set_ceg_ethr
+  END INTERFACE
+  CALL qecann_set_ceg_ethr(REAL(ethr_in, c_double))
+END SUBROUTINE qzeth
 """
     src = src.rstrip() + "\n" + proxy_sub
     f90.write_text(src, encoding="utf-8")
-    print(f"Patched {f90} ({count} CALL ZGEMM sites -> qzgmm)")
+    print(f"Patched {f90} ({count} CALL ZGEMM sites -> qzgmm, {skipped_sc} overlap `sc` sites kept in FP64)")
 
 
 if __name__ == "__main__":

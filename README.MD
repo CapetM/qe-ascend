@@ -13,6 +13,7 @@
 * **精度与收敛门禁（全量通过）**
   * 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，240 个力分量）逐原子力最大偏差 **`max_{i,α} |F_NPU - F_CPU| = 4.20e-07 Ry/bohr`**（低于 `pw.x` 6 位小数打印分辨率 `5e-7`）；应力 `|Δσ| < 1e-8 Ry/bohr³`，压强 `|ΔP| < 0.01 kbar`。
   * `4 / 16 / 32 / 64 / 128` 原子总能量差稳定收敛在 **`-2.28 ~ -6.0 µeV/atom`**（128 原子五算子全开 + 设备端 `|ψ|²` 规约 + `aclnnIndexSelect` 紧凑 gather **`-2.28 µeV/atom`**），`fftw` 调用归零；同输入连续运行总能量逐位一致。
+  * **通用物理场景（USPP 金属 & 自旋极化磁性）**：32 原子 FCC Au USPP 金属（352 e⁻、MV smearing、双网格、多 k 点）经自适应混合精度 Davidson 收敛与 CPU 同为 11 步，**`ΔE = -2.93 µeV/atom`、`dEf = +0.0000 meV`、`max|ΔF| = 3.61e-6 Ry/bohr`**；16 原子 `nspin=2` 铁磁 BCC Fe 跑满 100 步 SCF 零漂移，**`ΔE = +3.08 µeV/atom`**，总/绝对磁矩 **`26.11 / 27.16 μB`** 与 CPU 完全一致。
 * **真实 40 核纯 MPI CPU 天花板 vs 910C（16 → 32 → 64 → 128 原子演进）**
   * 在 `40` 单线程物理核上，纯 MPI（`OMP=1`）远快于混合 OpenMP（16 原子 `4×10 = 173.02s` → `4×4 = 14.97s` → **`32×1 = 2.69s`**）。
   * **16 原子（`bench_c_s16_fs.in`）**：`4×4` 910C（`4.79s` 含 `~1.5s` 冷启动）慢于 `32×1` CPU（`2.69s`），同 rank（`4×1 = 11.08s`）下 **`2.31×`**。
@@ -80,7 +81,20 @@
 
 * **非对称紧凑传输消融（`QECANN_COMPACT`）**：`QECANN_COMPACT=2` 同时在设备端启用 `aclnnScatter` + `aclnnIndexSelect` 时，`aclnnScatter` 在 `[160, 2.21M]` 触发 Vector Core 标量散射瓶颈（单次 `~200–250 ms`，`vloc_psi` 退化至 `30.47s`、`sum_band` 退化至 `9.59s`）；改为默认 `QECANN_COMPACT=1`（Host OpenMP scatter + Device `aclnnIndexSelect` gather）后，设备侧仅增加 `~4–6 ms`，但将 `vloc_psi` D2H 传输压降 `60×`、`avg_tot_ms` 从 `123–150 ms` 降至 **`89.7–110.2 ms`**（`vloc_psi` `15.96s → 12.78s`）。
 
-### 1.5 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，`z: 0.750 → 0.765`）
+### 1.5 通用物理场景验证（USPP 重过渡金属 Au32 & 自旋极化铁磁金属 Fe16）
+
+| 体系与物理特性 | 指标 | **CPU `32×1`** | **910C 五算子 (`4×4`, `OB=8`)** | 精度 / 加速比 |
+| --- | --- | ---: | ---: | :--- |
+| **Au32 FCC 金属 (`bench_au_uspp_metal32.in`)**（USPP 双网格 + MV smearing + 多 k 点 + 非零力） | `! total energy` / `E_F` | `-2139.06487138 Ry` / `15.6996 eV` | **`-2139.06487828 Ry` / `15.6996 eV`** | **`-2.93 µeV/atom`**，`dEf = 0.0000 meV`（均 11 步） |
+| | 96 个力分量 / 压强 | `0.039620` / `-25.36 kbar` | **`0.039621` / `-25.37 kbar`** | **`max\|ΔF\| = 3.61e-06 Ry/bohr`** |
+| | **`PWSCF` / `electrons` / `c_bands`** | `53.24s / 44.96s / 40.38s` | **`44.69s / 27.96s / 22.34s`** | **`1.19×` / `1.61×` / `1.81×`** |
+| | `vloc_psi` / `calbec` / `add_vuspsi` | `9.38s / 5.06s / 3.06s` | **`4.02s / 1.49s / 0.75s`** | **`2.33×` / `3.40×` / `4.08×`** |
+| **Fe16 铁磁金属 (`bench_fe_spin16.in`)**（`nspin=2` 双自旋通道 + MV smearing） | 第 100 步能量 / 磁矩 | `-875.56649770 Ry` / `26.11 (27.16) μB` | **`-875.56649408 Ry` / `26.11 (27.16) μB`** | **`+3.08 µeV/atom`**，总/绝对磁矩逐位一致 |
+| | **`PWSCF` / `vloc_psi`** *(100 步)* | `257.45s / 88.17s` | **`245.55s / 51.13s`** | **`1.05×` / `1.72×`**（`~7,000` 次调用零漂移） |
+
+* **自适应混合精度 Davidson（USPP 稳定性突破）**：在 Au32 USPP 金属上暴露出 FP32 `cegterg` 的两个真实数值边界——重叠矩阵 `sc` 触发 `cdiaghg` Cholesky 非正定、以及末步 `ethr < 1e-8` 残差相消撞上 FP32 噪声底板。`patch_qe_zgemm.py` 现将 `sc` 恒保 FP64，并通过 `qecann_set_ceg_ethr(ethr)` 在 `ethr >= 1e-8` 时全速走 910C Cube Core、末步精修（`ethr < 1e-8`）自动切回 FP64，兼顾收敛稳定与 `1.81×` `c_bands` 加速。
+
+### 1.6 16 原子 5 步 BFGS `relax`（`bench_c_s16_relax.in`，`z: 0.750 → 0.765`）
 
 | 步数 | `ΔE` (`Ry`) | `Total force` (`CPU / 910C`) | `max_{i,α} \|ΔF\|` (`Ry/bohr`) | `P` (`kbar`) |
 | --- | ---: | ---: | ---: | ---: |
@@ -92,7 +106,7 @@
 
 * `4×4` 对比：`PWSCF 58.02s → 14.21s`（`4.08×` WALL），`electrons 54.08s → 10.38s`（`5.21×`），`vloc_psi 41.16s → 3.74s`（`11.01×`，稳态 `8.28 vs 148.1 ms` = **`17.9×`**）。
 
-### 1.6 线程与并发扫描（`bench_c_s16_fs.in`）
+### 1.7 线程与并发扫描（`bench_c_s16_fs.in`）
 
 ![40 核 CPU 线程扫描与 910C 对比](docs/figs/cpu_thread_sweep.svg)
 
@@ -126,14 +140,16 @@
 qe-ascend/
 ├── README.MD                        # 本手册（纯 QE 主线）
 └── qe_bridge/
-    ├── benches/                     # 7 个基准输入文件
+    ├── benches/                     # 9 个基准输入文件
     │   ├── bench_c_dense.in         # 4 原子石墨 (24×24×60)
     │   ├── bench_c_super16.in       # 16 原子石墨 SCF (45×45×60)
     │   ├── bench_c_s16_fs.in        # 16 原子石墨含力+应力 (45×45×60)
     │   ├── bench_c_s16_relax.in     # 16 原子 5 步 BFGS relax
     │   ├── bench_c_super32.in       # 32 原子石墨 (45×45×120)
     │   ├── bench_c_super64.in       # 64 原子石墨 (96×96×60)
-    │   └── bench_c_super128.in      # 128 原子石墨 (96×96×120)
+    │   ├── bench_c_super128.in      # 128 原子石墨 (96×96×120)
+    │   ├── bench_au_uspp_metal32.in # 32 原子 FCC Au USPP 金属 (MV smearing + 力/应力)
+    │   └── bench_fe_spin16.in       # 16 原子 BCC Fe 铁磁金属 (nspin=2)
     └── fft/                         # 卸载核心源码与补丁
         ├── CMakeLists.txt
         ├── qecann_vloc.cpp          # 双Die + v_r/vkb缓存 + 11-op vloc_psi + 6-op sum_band + calbec/add_vuspsi/cegterg ZGEMM
@@ -196,6 +212,6 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ../../bin/pw_cpu.x -nk 4 
 ## 5. 下一步路线图
 
 1. **定制 AscendC 向量化 G 空间 scatter**：绕开 `aclnnScatter` 标量瓶颈，补齐 H2D 侧 `60×` 压缩（已完成 D2H 侧 `aclnnIndexSelect` 紧凑 gather）。
-2. **通用材料与物理场景验证**：金属（非整数占据）、自旋极化（`nspin=2`）、多物种 USPP/PAW 催化 slab 与长程 `relax`（`≥20` 步）。
+2. **更大规模多物种催化体系**：在已通过的 Au32 USPP 金属与 Fe16 `nspin=2` 基础上，拓展多物种 PAW/USPP 催化 slab 与长程 `relax`（`≥20` 步）。
 3. **片内 UB 融合 AscendC 2D Cooley-Tukey**：针对 `N ≥ 160` 超大网格避免 `aclnnPermute` HBM 往返开销。
 4. **一键复现与原始日志归档**：补齐自动化 `repro.sh` 门禁与标准 `.patch` 补丁集。

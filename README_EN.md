@@ -16,6 +16,7 @@ All benchmarks compare the patched `pw.x` on **1× Ascend 910C (dual-die, 2×64 
 * **Energy difference (`4 / 16 / 32 / 64 / 128` atoms):** `-2.28` to `-6.0 µeV/atom` (128-atom 5-kernel + device `|ψ|²` reduction + `aclnnIndexSelect` compact gather: **`-2.28 µeV/atom`**), `fftw` calls = **`0`**.
 * **Per-atom forces (16-atom 5-step BFGS `relax`, 240 components):** **`max_{i,α} |F_NPU - F_CPU| = 4.20e-07 Ry/bohr`** (below QE's 6-decimal printing resolution floor of `5e-7`).
 * **Stress & pressure:** `|Δσ| < 1e-8 Ry/bohr³`, `|ΔP| < 0.01 kbar`.
+* **USPP Metal & Spin-Polarized Magnet:** 32-atom FCC Au USPP metal (`mv` smearing, dual-grid, multi-k) converges in exact 11-iter parity with **`-2.93 µeV/atom`**, **`dEf = +0.0000 meV`**, **`max|ΔF| = 3.61e-6 Ry/bohr`** (96 comps); 16-atom ferromagnetic BCC Fe (`nspin=2`) matches **`+3.08 µeV/atom`** and exact magnetization **`26.11 / 27.16 μB`** over 100 SCF steps.
 
 ### 2. True 40-Core Pure-MPI CPU Baseline & 32-Atom Crossover
 A full CPU thread sweep revealed severe OpenMP contention in `pw_cpu.x`: **pure MPI (`OMP=1`)** is dramatically faster than hybrid runs (`4×10 = 173.02s` → `4×4 = 14.97s` → **`32×1 = 2.69s`** on 16 atoms).
@@ -30,8 +31,11 @@ A full CPU thread sweep revealed severe OpenMP contention in `pw_cpu.x`: **pure 
 | **128 atoms (`bench_c_super128.in`, 5-kernel, 11 iters)** `PWSCF` *(incl. cold start)* | `171.56s` | **`62.66s`** | **`2.74×`** |
 | **128 atoms (5-kernel, 11 iters)** `electrons` / `c_bands` | `153.84s` / `136.55s` | **`45.90s` / `33.26s`** | **`3.35×` / `4.11×`** *(exact 11-iter parity)* |
 | **128 atoms (5-kernel)** `vloc_psi` / `sum_band` / `calbec` / `add_vuspsi` | `48.45s` / `12.77s` / `12.65s` / `12.39s` | **`12.78s` / `4.62s` / `1.92s` / `2.84s`** | **`3.79×` / `2.76×` / `6.59×` / `4.36×`** |
+| **32-atom FCC Au USPP Metal (`bench_au_uspp_metal32.in`, 11 iters)** `PWSCF` / `electrons` / `c_bands` | `53.24s` / `44.96s` / `40.38s` | **`44.69s` / `27.96s` / `22.34s`** | **`1.19×` / `1.61×` / `1.81×`** (`vloc_psi 2.33×`, `add_vuspsi 4.08×`) |
+| **16-atom BCC Fe Magnet (`bench_fe_spin16.in`, `nspin=2`, 100 iters)** `PWSCF` / `vloc_psi` | `257.45s` / `88.17s` | **`245.55s` / `51.13s`** | **`1.05×` / `1.72×`** (`M_tot = 26.11 vs 26.11 μB`) |
 
 * **128-atom accuracy (`-1468.58780498 vs -1468.58778355 Ry`, both 11 SCF iters):** **`-2.28 µeV/atom`** (4-way SIMD full-buffer 128-bit `vkb` hash with **`97.7%`** hit rate; split-real transposed `cegterg` `ZGEMM`; device-side `sum_band` `|ψ|²` reduction cutting D2H from `1.42 GB` to `8.8 MB`; default `QECANN_COMPACT=1` host scatter + device `aclnnIndexSelect` gather cutting `vloc_psi` D2H by `60×`, while avoiding the `~200–250 ms` Vector-Core bottleneck observed with `aclnnScatter` at `QECANN_COMPACT=2`).
+* **Adaptive Mixed-Precision Davidson (USPP stability):** Testing Au32 USPP metal exposed two real FP32 boundaries in `cegterg` (`sc` overlap Cholesky indefiniteness and residual cancellation below `ethr < 1e-8`). Keeping the 4 `sc` overlap sites in FP64 and gating `cegterg` offload on `ethr >= 1e-8` (`QECANN_CEGTERG_MIN_ETHR`) achieves exact 11-iter convergence parity and `1.81×` `c_bands` speedup.
 * **64-atom accuracy (`-734.29249061 vs -734.29247304 Ry`, 9 SCF iters):** **`-3.74 µeV/atom`** (isolated `calbec + add_vuspsi` FP32 error is `+2.1e-7 Ry = 0.045 µeV/atom`).
 * **Roofline verification (`bench_ct_120.cpp`):** single-die dense `N=120` runs in **`1.355 ms` (`49.6 TFLOPS` FP32)**, outperforming pure-ACL 2D Cooley-Tukey (`32.4–36.1 ms`) by `24×` due to HBM permute traffic.
 
@@ -76,7 +80,7 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 mpirun -np 32 ../../bin/pw_cpu.x -nk 4 
 
 ## Current Limitations & Roadmap
 1. **Custom vectorized AscendC G-space scatter** to pair with the `aclnnIndexSelect` compact gather (`QECANN_COMPACT=1`) without hitting `aclnnScatter`'s Vector-Core bottleneck.
-2. **Broader physics validation**: metallic systems (fractional occupations), spin-polarized (`nspin=2`), multi-species USPP/PAW catalysis slabs, and long-trajectory `relax` (`≥20` steps).
+2. **Multi-species catalysis slabs & long trajectories**: extend beyond verified Au32 USPP metal and Fe16 `nspin=2` to multi-species PAW/USPP catalysis slabs and `≥20`-step `relax` / AIMD.
 3. **Fused AscendC 2D Cooley-Tukey kernel** (on-chip UB transpose) for very large grids (`N ≥ 160`), avoiding the HBM permute overhead measured in `bench_ct_120.cpp`.
 
 ## License
