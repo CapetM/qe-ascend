@@ -53,6 +53,7 @@ flowchart LR
 | **16 原子 BCC Fe** (`bench_fe_spin16.in`) | **`nspin=2` 铁磁金属**, 100 步 | `257.45 s` | **`245.55 s`** | **`1.05×`** | `vloc_psi 1.72×` (~7,000 次零漂移) | `+3.08 µeV/atom`, 磁矩 `26.11 / 27.16 μB` 一致 |
 | **Rh(111)+N 催化表面** (`bench_rh_n_slab_relax.in`) | **多物种 USPP Slab**, 10 步 BFGS (`45×45×144`) | `364.52 s` | `555.11 s` *(小网格+USPP FP64 守卫)* | `0.66×` *(加速边界对照)* | `9,568` 次 AscendC 散射零报错 | **`+0.08 µeV/atom`**, `Δ\|F\| = 3.0e-6` *(10 步累计)* |
 | **Rh(111)-p(3×3)+N** (`bench_rh3x3_n_slab.in`) | **37 原子大催化 Slab**, 545 e⁻, 4 个不可约 k 点 | `258.85 s` | **`253.25 s`** *(默认安全 `258.76s`)* | **`1.02×`** *(默认 `1.00×`)* | `add_vuspsi 5.16×`, `calbec 4.06×`, `c_bands 1.20×` | **`0.00 µeV/atom`** *(打印 8 位小数完全一致)*, `Total force` 一致 |
+| **85 原子 Ru-PbBiO2Cl** (`bench_ru_pbbio2cl_scf.in`) | **USPP + `nspin=2` + DFT-D3 + 偶极修正**, 808 e⁻, `120×216×256` | 待测 | **`18m 40.57s`** *(`fast`; `safe` `24m 54.59s`)* | `fast` 较 `safe` **`1.33×`** *(`-25%`)* | `calbec 8.33×` *(CPU `-93.3%`)*, `cegterg 1.71×`, `h_psi 99.54s` | `fast` vs `safe`: **`-0.53 µeV/atom`**, `Δ\|F\| = 3.0e-6`, `2.00 / 2.15 μB` 一致 |
 
 ![32 原子反超 32 核纯 MPI CPU 与热点迁移](docs/figs/scaling_hotspot.svg)
 

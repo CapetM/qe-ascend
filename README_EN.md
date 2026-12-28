@@ -51,6 +51,7 @@ flowchart LR
 | **16-atom BCC Fe** (`bench_fe_spin16.in`) | **`nspin=2` Magnet**, 100 iters | `257.45 s` | **`245.55 s`** | **`1.05×`** | `vloc_psi 1.72×` (~7,000 calls, zero drift) | `+3.08 µeV/atom`, `26.11 / 27.16 μB` exact |
 | **Rh(111)+N Catalysis Slab** (`bench_rh_n_slab_relax.in`) | **Multi-species USPP Slab**, 10-step BFGS (`45×45×144`) | `364.52 s` | `555.11 s` *(small grid + USPP FP64 guard)* | `0.66×` *(crossover bound)* | `9,568` AscendC scatter calls, zero crashes | **`+0.08 µeV/atom`**, `Δ\|F\| = 3.0e-6` *(10-step cum.)* |
 | **Rh(111)-p(3×3)+N** (`bench_rh3x3_n_slab.in`) | **37-atom USPP Slab**, 545 e⁻, 4 IBZ k-pts | `258.85 s` | **`253.25 s`** *(default safe `258.76s`)* | **`1.02×`** *(default `1.00×`)* | `add_vuspsi 5.16×`, `calbec 4.06×`, `c_bands 1.20×` | **`0.00 µeV/atom`** *(8-decimal print match)*, `Total force` exact |
+| **85-atom Ru-PbBiO2Cl** (`bench_ru_pbbio2cl_scf.in`) | **USPP + `nspin=2` + DFT-D3 + dipfield**, 808 e⁻, `120×216×256` | TBD | **`18m 40.57s`** *(`fast`; `safe` `24m 54.59s`)* | `fast` vs `safe` **`1.33×`** *(`-25%`)* | `calbec 8.33×` *(CPU `-93.3%`)*, `cegterg 1.71×`, `h_psi 99.54s` | `fast` vs `safe`: **`-0.53 µeV/atom`**, `Δ\|F\| = 3.0e-6`, `2.00 / 2.15 μB` exact |
 
 ![32-Atom Crossover & Hotspot Migration](docs/figs/scaling_hotspot.svg)
 

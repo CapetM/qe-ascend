@@ -2,6 +2,20 @@
 
 All notable changes to `qe-ascend` are documented in this file.
 
+## [Unreleased] - 2026-12-28
+
+### Added
+- **6th Offloaded Kernel — `rotate_wfc_k` ZGEMM (`patch_qe_zgemm.py`)**:
+  - Offloads `wfcinit` `rotate_wfc_k` ZGEMM calls to 910C Cube Core while keeping USPP `IF (overlap)` `sc` sites in FP64 (`skipped >= 1` assertion).
+  - Reduces 128-atom graphite `wfcinit` from `14.83s → 7.88s` (`-46.9%`, Host CPU `-84.9%`) and total `PWSCF` to **`51.45s`** (10-step norm. **`~3.05×`**, raw `3.33×`, `-2.80 µeV/atom`).
+- **UX, CI & Patch Hardening**:
+  - Added `QECANN_PROFILE=safe|fast` preset (with strict `strtod` + NaN validation), parameterized `QECANN_NPU_ARCH`, added `Rh37N_Slab` to `repro.sh`, and added CPU-only GitHub CI + `tests/test_patches.py`.
+  - Cleaned `qe-7.3.1-qecann.patch` (removed unrelated experimental files, enforced LF line endings via `.gitattributes`; byte-exact match with Python patch scripts on upstream QE 7.3.1).
+- **85-atom `Ru-PbBiO2Cl` Spin-Polarized USPP + DFT-D3 + Dipfield Benchmark**:
+  - Fixed species label `O_ads` → `O2` in `bench_ru_pbbio2cl_scf.in` and `bench_ru_pbbio2cl_relax.in` (QE truncated 5-char `O_ads` to `O_a`, causing `dft-d3` `R0_AB = 0.000` and `NaN` total energy).
+  - Verified clean 18-step convergence on dual-die 910C (`fftw = 0`): `QECANN_PROFILE=safe` **`24m 54.59s`** (`-6565.76898140 Ry`, `2.00 / 2.15 μB`, `Total force = 0.238754`) vs `QECANN_PROFILE=fast` **`18m 40.57s`** (**`1.33×`**, Host CPU `-39%`, `calbec 8.33×` WALL / `14.89×` CPU, `cegterg 1.71×`, **`-0.53 µeV/atom`**, `Δ|F| = 3.0e-6`, exact magnetization).
+  - Identified remaining USPP CPU bottlenecks on `fast`: `sum_band` (`304.50s`, 27.2%, dominated by `addusdens`), `s_psi` (`150.31s`, 13.4%, `1191.67s` CPU), and `newd` (`135.89s`, 12.1%).
+
 ## [v0.5.0] - 2026-12-28
 
 ### Added
