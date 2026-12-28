@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Patch QE 7.3.1 Modules/becmod.f90 (calbec_k) and PW/src/add_vuspsi.f90 (add_vuspsi_k)
+to offload large ZGEMM calls to Ascend 910C Cube Cores via libqecann_vloc.so.
+Supports QECANN_ZGEMM=0 at runtime for instant CPU fallback."""
+import os
+from pathlib import Path
+import shutil
+import sys
+
+
+def resolve_qe_root() -> Path:
+    raw = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("QE_ROOT", "/mnt/workspace/qe_ascend/q-e")
+    root = Path(raw).expanduser().resolve()
+    if not (root / "PW" / "src" / "add_vuspsi.f90").exists():
+        raise SystemExit(f"ERROR: Could not find QE tree under {root}\nUsage: python3 {sys.argv[0]} /path/to/q-e")
+    return root
+
+
+def patch_add_vuspsi(qe_root: Path) -> None:
+    f90 = qe_root / "PW" / "src" / "add_vuspsi.f90"
+    bak = qe_root / "PW" / "src" / "add_vuspsi.f90.bak"
+    if not bak.exists():
+        shutil.copy2(f90, bak)
+        print(f"Backed up {f90} -> {bak}")
+    src = bak.read_text(encoding="utf-8")
+
+    old_decl = """     SUBROUTINE add_vuspsi_k()
+       !-----------------------------------------------------------------------
+       !! See add_vuspsi_gamma for comments
+       !
+       IMPLICIT NONE"""
+    new_decl = """     SUBROUTINE add_vuspsi_k()
+       !-----------------------------------------------------------------------
+       !! See add_vuspsi_gamma for comments
+       !
+       USE, INTRINSIC :: iso_c_binding, ONLY : c_int, c_int32_t, c_double
+       IMPLICIT NONE
+       INTERFACE
+          FUNCTION qecann_add_vuspsi_k(lda_i, n_i, m_i, nkb_i, vkb_dp, ps_dp, hpsi_dp) &
+               BIND(C, name="qecann_add_vuspsi_k") RESULT(rc)
+            IMPORT :: c_int, c_int32_t, c_double
+            INTEGER(c_int32_t), VALUE :: lda_i, n_i, m_i, nkb_i
+            COMPLEX(c_double), INTENT(IN) :: vkb_dp(*), ps_dp(*)
+            COMPLEX(c_double), INTENT(INOUT) :: hpsi_dp(*)
+            INTEGER(c_int) :: rc
+          END FUNCTION qecann_add_vuspsi_k
+       END INTERFACE
+       INTEGER(c_int) :: qec_av_rc"""
+    assert old_decl in src, "Could not find add_vuspsi_k declaration!"
+    src = src.replace(old_decl, new_decl, 1)
+
+    old_call = """       CALL ZGEMM( 'N', 'N', n, m, nkb, ( 1.D0, 0.D0 ) , vkb, &
+                   lda, ps, nkb, ( 1.D0, 0.D0 ) , hpsi, lda )"""
+    new_call = """       qec_av_rc = qecann_add_vuspsi_k( INT(lda, c_int32_t), INT(n, c_int32_t), &
+            INT(m, c_int32_t), INT(nkb, c_int32_t), vkb(1,1), ps(1,1), hpsi(1,1) )
+       IF ( qec_av_rc /= 0_c_int ) THEN
+          CALL ZGEMM( 'N', 'N', n, m, nkb, ( 1.D0, 0.D0 ) , vkb, &
+                      lda, ps, nkb, ( 1.D0, 0.D0 ) , hpsi, lda )
+       ENDIF"""
+    assert old_call in src, "Could not find add_vuspsi_k ZGEMM call!"
+    src = src.replace(old_call, new_call, 1)
+
+    f90.write_text(src, encoding="utf-8")
+    print(f"Patched {f90} (add_vuspsi_k -> qecann_add_vuspsi_k)")
+
+
+def patch_becmod(qe_root: Path) -> None:
+    f90 = qe_root / "Modules" / "becmod.f90"
+    bak = qe_root / "Modules" / "becmod.f90.bak"
+    if not bak.exists():
+        shutil.copy2(f90, bak)
+        print(f"Backed up {f90} -> {bak}")
+    src = bak.read_text(encoding="utf-8")
+
+    old_call = """       CALL ZGEMM( 'C', 'N', nkb, m, npw, (1.0_DP,0.0_DP), &
+                 beta, npwx, psi, npwx, (0.0_DP,0.0_DP), betapsi, nkb )"""
+    call_pos = src.find(old_call)
+    assert call_pos != -1, "Could not find calbec_k ZGEMM call!"
+
+    imp_pos = src.rfind("IMPLICIT NONE", 0, call_pos)
+    assert imp_pos != -1, "Could not find IMPLICIT NONE in calbec_k!"
+
+    decl_inject = """USE, INTRINSIC :: iso_c_binding, ONLY : c_int, c_int32_t, c_double
+    IMPLICIT NONE
+    INTERFACE
+       FUNCTION qecann_calbec_k(npwx_i, npw_i, nkb_i, m_i, beta_dp, psi_dp, betapsi_dp) &
+            BIND(C, name="qecann_calbec_k") RESULT(rc)
+         IMPORT :: c_int, c_int32_t, c_double
+         INTEGER(c_int32_t), VALUE :: npwx_i, npw_i, nkb_i, m_i
+         COMPLEX(c_double), INTENT(IN) :: beta_dp(*), psi_dp(*)
+         COMPLEX(c_double), INTENT(OUT) :: betapsi_dp(*)
+         INTEGER(c_int) :: rc
+       END FUNCTION qecann_calbec_k
+    END INTERFACE
+    INTEGER(c_int) :: qec_cb_rc"""
+
+    src = src[:imp_pos] + decl_inject + src[imp_pos + len("IMPLICIT NONE"):]
+
+    new_call = """       qec_cb_rc = qecann_calbec_k( INT(npwx, c_int32_t), INT(npw, c_int32_t), &
+            INT(nkb, c_int32_t), INT(m, c_int32_t), beta, psi, betapsi )
+       IF ( qec_cb_rc /= 0_c_int ) THEN
+          CALL ZGEMM( 'C', 'N', nkb, m, npw, (1.0_DP,0.0_DP), &
+                    beta, npwx, psi, npwx, (0.0_DP,0.0_DP), betapsi, nkb )
+       ENDIF"""
+    src = src.replace(old_call, new_call, 1)
+
+    f90.write_text(src, encoding="utf-8")
+    print(f"Patched {f90} (calbec_k -> qecann_calbec_k)")
+
+
+if __name__ == "__main__":
+    qe_root = resolve_qe_root()
+    patch_add_vuspsi(qe_root)
+    patch_becmod(qe_root)

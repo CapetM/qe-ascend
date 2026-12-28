@@ -22,12 +22,15 @@ A full CPU thread sweep revealed severe OpenMP contention in `pw_cpu.x`: **pure 
 
 ![40-Core CPU Thread Sweep](docs/figs/cpu_thread_sweep.svg)
 
-| System | CPU `32×1` *(True Optimum)* | **910C Dual-Die (`4×4`, incl. cold start)** | Speedup vs. `32×1` |
+| System | CPU `32×1` *(True Optimum)* | **910C Dual-Die (`4×4`, `OB=8`)** | Speedup vs. `32×1` |
 | --- | ---: | ---: | ---: |
 | **16 atoms (`bench_c_s16_fs.in`)** `PWSCF` | **`2.69s`** | `4.79s` *(incl. `~1.5s` cold start)* | `0.56×` *(equal-rank `4×1=11.08s` → `2.31×`)* |
-| **32 atoms (`bench_c_super32.in`)** `PWSCF` | `9.34s` | **`9.18s`** | **`1.02×`** *(16 CPU threads vs 32 cores)* |
-| **32 atoms** `electrons` | `8.06s` | **`6.33s`** | **`1.27×`** |
-| **32 atoms** `vloc_psi` (steady-state) | `56.1 ms/call` | **`17.68 ms/call`** | **`3.17×`** |
+| **32 atoms (`bench_c_super32.in`)** `PWSCF` / `electrons` | `9.34s` / `8.06s` | **`8.40s` / `5.63s`** | **`1.11×` / `1.43×`** |
+| **64 atoms (`bench_c_super64.in`, 4-kernel)** `c_bands` / `electrons` | `18.03s` / `21.66s` | **`12.42s` / `18.23s`** | **`1.45×` / `1.19×`** |
+| **64 atoms** `calbec` / `add_vuspsi` (Cube `ZGEMM`) | `1.37s` / `1.34s` | **`0.53s` / `0.40s`** | **`2.58×` / `3.35×`** *(vs `ZGEMM=0`: `3.13×` / `3.75×`)* |
+
+* **64-atom accuracy (`-734.29248944 vs -734.29247304 Ry`):** `-3.49 µeV/atom` (isolated `calbec + add_vuspsi` FP32 error is only `+2.1e-7 Ry = 0.045 µeV/atom`, `vkb` HBM cache hit rate `96.9%`).
+* **Roofline verification (`bench_ct_120.cpp`):** single-die dense `N=120` runs in **`1.355 ms` (`49.6 TFLOPS` FP32)**, outperforming pure-ACL 2D Cooley-Tukey (`32.4–36.1 ms`) by `24×` due to HBM permute traffic.
 
 ![32-Atom Crossover & Hotspot Migration](docs/figs/scaling_hotspot.svg)
 
