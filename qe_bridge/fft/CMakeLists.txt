@@ -35,11 +35,12 @@ set_target_properties(qecann_vloc PROPERTIES
     INSTALL_RPATH "${ASCEND_ROOT}/lib64;\$ORIGIN"
 )
 
+set(QECANN_NPU_ARCH "dav-2201" CACHE STRING "Target NPU architecture for bisheng (e.g. dav-2201 for Ascend 910C)")
 if(BISHENG_COMPILER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/qecann_scatter.asc")
     set(SCATTER_LIB "${CMAKE_CURRENT_BINARY_DIR}/libqecann_scatter.so")
     add_custom_command(
         OUTPUT "${SCATTER_LIB}"
-        COMMAND "${BISHENG_COMPILER}" -O3 -shared -fPIC -x asc --npu-arch=dav-2201
+        COMMAND "${BISHENG_COMPILER}" -O3 -shared -fPIC -x asc "--npu-arch=${QECANN_NPU_ARCH}"
             "${CMAKE_CURRENT_SOURCE_DIR}/qecann_scatter.asc"
             -o "${SCATTER_LIB}"
             "-I${ASCEND_ROOT}/include" "-L${ASCEND_ROOT}/lib64" -lascendcl

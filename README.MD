@@ -41,7 +41,7 @@ flowchart LR
 
 ## 核心性能与精度一览
 
-> **测试环境与公平基线说明**：所有测试均在同一台服务器对比——**1× Ascend 910C（双 Die，2×64 GiB HBM，CANN `9.0.0`）** 对比未打补丁的 **`pw_cpu.x`（FFTW3）** 在同机 **40 核单路 ARM CPU（240 GiB RAM）** 上经线程扫描测得的**纯 MPI 最优配置（`32×1`）**，而非存在严重 OpenMP 锁争抢的混合线程配置。
+> **测试环境与公平基线说明**：所有测试均在同一台服务器对比——**1× Ascend 910C（双 Die，2×64 GiB HBM，CANN `9.0.0`；运行配置为 `-np 4 × OMP=4, OPENBLAS=8`，即同时最多动用 32 个 Host CPU 线程处理未卸载部分与 BLAS）** 对比未打补丁的 **`pw_cpu.x`（FFTW3）** 在同机 **40 核单路 ARM CPU（240 GiB RAM）** 上经线程扫描测得的**纯 MPI 最优配置（`32×1`）**。模守恒（NC）体系默认开箱 **`1.40×–2.80×`**；USPP 体系默认 `QECANN_PROFILE=safe` 保守守卫（`1.00×`），单点 SCF 可切换 `QECANN_PROFILE=fast`（`1.02×–1.26×`）。
 
 | 测试体系 | 网格与物理特征 | CPU `32×1` *(最优)* | **910C 双 Die (`4×4`)** | **端到端加速比** | **关键子模块加速比** | **精度（能量 / 力 / 磁矩）** |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -69,6 +69,7 @@ flowchart LR
 ```bash
 cd qe_bridge/fft
 cmake -S . -B build && cmake --build build -j
+# 如需适配其他昇腾型号，可传入：-DQECANN_NPU_ARCH=dav-2201
 ```
 > 若环境中未检测到 `bisheng`，CMake 会发出告警并跳过 `libqecann_scatter.so`，运行时自动安全回退至 `QECANN_COMPACT=1`。
 
@@ -114,8 +115,9 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 | :--- | :---: | :--- |
 | `QECANN_COMPACT` | `3` | G 空间传输模式：`0`=全网格 H2D/D2H，`1`=Host 散射 + 设备 `aclnnIndexSelect` gather，`2`=`aclnnScatter` + gather（消融对照），**`3`=AscendC 40 核融合清零散射 + 设备 gather** |
 | `QECANN_MAX_BATCH` | `160` | 大网格（`n3d > 200,000`）单次送入 NPU 的最大能带批大小，防止 `wfcinit` 阶段申请数 GB 锁页内存 |
-| `QECANN_VLOC_MIN_ETHR` | `1e-11` | USPP 体系下 `vloc_psi` / `add_vuspsi` 的极紧步 FP64 安全回退门限（默认仅在 `ethr < 1e-11` 回退，保留 95%+ 910C 卸载并防止后期 Cholesky 线性相关；NC 体系恒走 910C） |
-| `QECANN_CALBEC_MIN_ETHR` / `QECANN_CEGTERG_MIN_ETHR` | `0.5` | USPP 体系默认保留 `calbec_k`（`S\|ψ⟩`）与 `cegterg` 子空间旋转在 FP64，防止 Cholesky 失去正定性；单点 SCF 可显式调低（如 `1e-10`）以换取更高加速比；NC 体系恒走 910C |
+| `QECANN_PROFILE` | `safe` | 一键预设档位：`safe`（默认：USPP `calbec`/`cegterg` 保 FP64 守卫，`vloc_min_ethr=1e-11`）或 `fast`（`calbec`/`cegterg` 放宽至 `1e-10`，适合单点 SCF）；显式设置下方单项 `MIN_ETHR` 时优先于预设 |
+| `QECANN_VLOC_MIN_ETHR` | `1e-11` | USPP 体系下 `vloc_psi` / `add_vuspsi` 的极紧步 FP64 安全回退门限（NC 体系恒走 910C） |
+| `QECANN_CALBEC_MIN_ETHR` / `QECANN_CEGTERG_MIN_ETHR` | `0.5` | USPP 体系默认保留 `calbec_k`（`S\|ψ⟩`）与 `cegterg` 子空间旋转在 FP64；`fast` 档位下为 `1e-10`；NC 体系恒走 910C |
 | `QECANN_ZGEMM` | `1` | 设为 `0` 可关闭 `calbec`/`add_vuspsi`/`cegterg` 矩阵乘卸载，仅保留 FFT 卸载 |
 | `QECANN_DEV_ID` | 自动绑卡 | 强制指定设备 ID；未设置时按 `OMPI_COMM_WORLD_LOCAL_RANK` > `MPI_LOCALRANKID` > `SLURM_LOCALID` > `PMI_LOCAL_RANK` 自动取模分配双 Die |
 | `QECANN_VLOC_VERBOSE` | `0` | 设为 `1` 打印每次 `vloc_psi` 调用的详细耗时日志 |

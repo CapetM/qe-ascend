@@ -39,7 +39,7 @@ flowchart LR
 
 ## Headline Benchmarks
 
-> **Testbed & Fair Baseline:** All benchmarks compare patched `pw.x` on **1× Ascend 910C (dual-die, 2×64 GiB HBM, CANN `9.0.0`)** against unpatched **`pw_cpu.x` (FFTW3)** on the same **40-core single-socket ARM host (240 GiB RAM)** running its **true pure-MPI optimum (`32×1`)** found by a full thread sweep.
+> **Testbed & Fair Baseline:** All benchmarks compare patched `pw.x` on **1× Ascend 910C (dual-die, 2×64 GiB HBM, CANN `9.0.0`; `-np 4 × OMP=4, OPENBLAS=8`, utilizing up to 32 host CPU threads for non-offloaded steps and BLAS)** against unpatched **`pw_cpu.x` (FFTW3)** on the same **40-core single-socket ARM host (240 GiB RAM)** running its **true pure-MPI optimum (`32×1`)**. Norm-conserving (NC) systems deliver **`1.40×–2.80×`** out of the box; USPP defaults to `QECANN_PROFILE=safe` (`1.00×`), while single-point SCF can select `QECANN_PROFILE=fast` (`1.02×–1.26×`).
 
 | System | Grid & Physics | CPU `32×1` *(Optimum)* | **910C Dual-Die (`4×4`)** | **End-to-End Speedup** | **Key Kernel Speedups** | **Accuracy (Energy / Force / Mag)** |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -67,6 +67,7 @@ flowchart LR
 ```bash
 cd qe_bridge/fft
 cmake -S . -B build && cmake --build build -j
+# Override target NPU arch if needed: -DQECANN_NPU_ARCH=dav-2201
 ```
 > If `bisheng` is unavailable, CMake emits a warning and skips `libqecann_scatter.so`; runtime automatically falls back to `QECANN_COMPACT=1`.
 
@@ -110,8 +111,9 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 | :--- | :---: | :--- |
 | `QECANN_COMPACT` | `3` | G-space transfer mode: `0`=full-grid H2D/D2H, `1`=host scatter + device `aclnnIndexSelect` gather, `2`=`aclnnScatter` + gather (ablation), **`3`=40-core AscendC fused zero+scatter + device gather** |
 | `QECANN_MAX_BATCH` | `160` | Max bands per NPU tile on large grids (`n3d > 200,000`), preventing multi-GB pinned allocations during `wfcinit` |
-| `QECANN_VLOC_MIN_ETHR` | `1e-11` | Ultra-tight CPU FP64 safety fallback threshold for USPP `vloc_psi` / `add_vuspsi` (keeps >95% of calls on 910C while preventing late-BFGS Cholesky linear dependence); NC (`ethr=1.0`) always runs on 910C |
-| `QECANN_CALBEC_MIN_ETHR` / `QECANN_CEGTERG_MIN_ETHR` | `0.5` | Keeps USPP `calbec_k` (`S\|ψ⟩`) and `cegterg` rotations in FP64 by default to preserve Cholesky positive-definiteness; single-point SCF can lower explicitly (e.g. `1e-10`) for extra speedup; NC always runs on 910C |
+| `QECANN_PROFILE` | `safe` | Preset profile: `safe` (default: USPP `calbec`/`cegterg` stay in FP64, `vloc_min_ethr=1e-11`) or `fast` (`calbec`/`cegterg` lowered to `1e-10` for single-point SCF); explicit `MIN_ETHR` overrides always win |
+| `QECANN_VLOC_MIN_ETHR` | `1e-11` | Ultra-tight CPU FP64 safety fallback threshold for USPP `vloc_psi` / `add_vuspsi` (NC always runs on 910C) |
+| `QECANN_CALBEC_MIN_ETHR` / `QECANN_CEGTERG_MIN_ETHR` | `0.5` | Keeps USPP `calbec_k` (`S\|ψ⟩`) and `cegterg` rotations in FP64 under `safe` (`1e-10` under `fast`); NC always runs on 910C |
 | `QECANN_ZGEMM` | `1` | Set to `0` to disable `calbec`/`add_vuspsi`/`cegterg` offload while keeping FFT offload active |
 | `QECANN_DEV_ID` | Auto | Explicit device ID override; defaults to local MPI rank (`OMPI`/`MPI`/`SLURM`/`PMI`) modulo device count |
 | `QECANN_VLOC_VERBOSE` | `0` | Set to `1` to log per-call `vloc_psi` timings |

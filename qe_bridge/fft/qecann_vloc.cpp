@@ -1229,6 +1229,34 @@ int qecann_sum_band_3d_sparse(
 static double g_ceg_ethr = 1.0;
 void qecann_set_ceg_ethr(double ethr) { g_ceg_ethr = ethr; }
 
+struct EthrProfile {
+    const char *name;
+    double vlocMin;
+    double calbecMin;
+    double cegMin;
+};
+
+static const EthrProfile &get_ethr_profile() {
+    static const EthrProfile p = []() {
+        const char *profEnv = std::getenv("QECANN_PROFILE");
+        bool fast = (profEnv && std::string(profEnv) == "fast");
+        EthrProfile cfg{
+            fast ? "fast" : "safe",
+            fast ? 1.0e-11 : 1.0e-11,
+            fast ? 1.0e-10 : 0.5,
+            fast ? 1.0e-10 : 0.5,
+        };
+        if (const char *e = std::getenv("QECANN_VLOC_MIN_ETHR")) cfg.vlocMin = std::atof(e);
+        if (const char *e = std::getenv("QECANN_CALBEC_MIN_ETHR")) cfg.calbecMin = std::atof(e);
+        if (const char *e = std::getenv("QECANN_CEGTERG_MIN_ETHR")) cfg.cegMin = std::atof(e);
+        std::fprintf(stderr,
+            "[QECANN] profile=%s vloc_min_ethr=%.1e calbec_min_ethr=%.1e cegterg_min_ethr=%.1e\n",
+            cfg.name, cfg.vlocMin, cfg.calbecMin, cfg.cegMin);
+        return cfg;
+    }();
+    return p;
+}
+
 // Zero-copy-staging sparse entry point:
 // Scatters Fortran complex(dp) psi(lda, m) directly into ACL pinned FP32 hInRe/hInIm
 // using 1-based igk(1:n) and nl(:), runs 3D Cube Core invFFT -> *v -> fwFFT,
@@ -1246,8 +1274,7 @@ int qecann_vloc_psi_3d_sparse(
     // For USPP ultra-tight late-BFGS steps (ethr < 1e-11), fall back to exact CPU FP64
     // so FP32 residual noise cannot cause linear dependence in Davidson ZPOTRF while
     // keeping >95% of vloc_psi calls on 910C. NC always passes g_ceg_ethr = 1.0.
-    const char *vEthrEnv = std::getenv("QECANN_VLOC_MIN_ETHR");
-    double vMinEthr = vEthrEnv ? std::atof(vEthrEnv) : 1.0e-11;
+    double vMinEthr = get_ethr_profile().vlocMin;
     if (vMinEthr > 0.0 && g_ceg_ethr < vMinEthr) return 1;
 
     // Cap per-call batch size on large grids so one-time wfcinit (e.g. m=576 on 96x96x60)
@@ -1603,8 +1630,7 @@ int qecann_calbec_k(
     if (!zgemm_enabled() || m < 8 || nkb < 16 || npw < 256) return 1;
     // Keep USPP calbec_k (used directly by S|psi>) in FP64 by default (ethr < 0.5);
     // NC calculations pass g_ceg_ethr = 1.0 and stay 100% on 910C Cube Core.
-    const char *cbEthrEnv = std::getenv("QECANN_CALBEC_MIN_ETHR");
-    double cbMinEthr = cbEthrEnv ? std::atof(cbEthrEnv) : 0.5;
+    double cbMinEthr = get_ethr_profile().calbecMin;
     if (cbMinEthr > 0.0 && g_ceg_ethr < cbMinEthr) return 1;
     std::lock_guard<std::mutex> lk(g_vloc.mu);
     if (g_vloc.init() != 0) return 1;
@@ -1692,8 +1718,7 @@ int qecann_add_vuspsi_k(
     const double *vkb_dp, const double *ps_dp, double *hpsi_dp)
 {
     if (!zgemm_enabled() || m_i < 8 || nkb_i < 16 || n_i < 256) return 1;
-    const char *avEthrEnv = std::getenv("QECANN_VLOC_MIN_ETHR");
-    double avMinEthr = avEthrEnv ? std::atof(avEthrEnv) : 1.0e-11;
+    double avMinEthr = get_ethr_profile().vlocMin;
     if (avMinEthr > 0.0 && g_ceg_ethr < avMinEthr) return 1;
     std::lock_guard<std::mutex> lk(g_vloc.mu);
     if (g_vloc.init() != 0) return 1;
@@ -1795,8 +1820,7 @@ int qecann_zgemm_ceg(
     if (cegEnv && cegEnv[0] == '0') return 1;
     // Keep USPP Davidson subspace rotations in FP64 by default (ethr < 0.5) so psi and spsi
     // remain strictly S-consistent across multi-step BFGS relax; NC (ethr = 1.0) stays on 910C.
-    const char *ethrEnv = std::getenv("QECANN_CEGTERG_MIN_ETHR");
-    double minEthr = ethrEnv ? std::atof(ethrEnv) : 0.5;
+    double minEthr = get_ethr_profile().cegMin;
     if (minEthr > 0.0 && g_ceg_ethr < minEthr) return 1;
 
     char ca = static_cast<char>(ta >= 'a' && ta <= 'z' ? ta - 32 : ta);
