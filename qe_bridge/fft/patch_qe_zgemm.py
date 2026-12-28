@@ -216,8 +216,42 @@ END SUBROUTINE qzeth
     print(f"Patched {f90} ({count} CALL ZGEMM sites -> qzgmm, {skipped_sc} overlap `sc` sites kept in FP64)")
 
 
+def patch_rotate_wfc_k(qe_root: Path) -> None:
+    f90 = qe_root / "KS_Solvers" / "DENSE" / "rotate_wfc_k.f90"
+    if not f90.exists():
+        print(f"Skipping {f90} (not found)")
+        return
+    bak = qe_root / "KS_Solvers" / "DENSE" / "rotate_wfc_k.f90.bak"
+    if not bak.exists():
+        shutil.copy2(f90, bak)
+        print(f"Backed up {f90} -> {bak}")
+    src = bak.read_text(encoding="utf-8")
+
+    # Offload large wfcinit ZGEMM calls (hc = psi^H*aux, NC sc = psi^H*psi, aux = psi*vc)
+    # via qzgmm (already defined in libks_solvers.a by patch_cegterg).
+    # Keep the USPP overlap `sc` call (psi^H * s_psi) in exact FP64 for Cholesky stability.
+    lines = src.splitlines(keepends=True)
+    in_overlap_if = False
+    count = 0
+    skipped = 0
+    for i, line in enumerate(lines):
+        if re.search(r"^\s*IF\s*\(\s*overlap\s*\)\s*THEN", line, flags=re.IGNORECASE):
+            in_overlap_if = True
+        elif in_overlap_if and re.search(r"^\s*(ELSE|END\s*IF)\b", line, flags=re.IGNORECASE):
+            in_overlap_if = False
+        if re.search(r"\bCALL\s+ZGEMM\s*\(", line, flags=re.IGNORECASE):
+            if in_overlap_if:
+                skipped += 1
+            else:
+                lines[i] = re.sub(r"\bCALL\s+ZGEMM\s*\(", "CALL qzgmm(", line, count=1, flags=re.IGNORECASE)
+                count += 1
+    f90.write_text("".join(lines), encoding="utf-8")
+    print(f"Patched {f90} ({count} CALL ZGEMM sites -> qzgmm, {skipped} USPP overlap `sc` site(s) kept in FP64)")
+
+
 if __name__ == "__main__":
     qe_root = resolve_qe_root()
     patch_add_vuspsi(qe_root)
     patch_becmod(qe_root)
     patch_cegterg(qe_root)
+    patch_rotate_wfc_k(qe_root)
